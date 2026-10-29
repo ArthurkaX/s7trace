@@ -439,3 +439,40 @@ fn remote_cli_against_a_live_plc() {
     assert!(unknown.is_empty(), "unknown PDUs: {unknown:#?}");
     server.stop();
 }
+
+/// A tag past the end of a DB, read in one block with a good neighbour: the
+/// block read fails every cycle until the bad tag is out of the plan. The
+/// poller reports it every 100 ms cycle; that must not keep pushing the plan
+/// rebuild back (the apply is debounced by 1.5 s), or the neighbour never
+/// gets a value.
+#[test]
+fn a_bad_tag_in_a_block_read_leaves_the_plan_and_frees_its_neighbour() {
+    let dir = TempDir::new("sim-server-bad-block");
+    let db = dir.path().join("s7trace.db");
+    let sim = Sim::start(sim_config());
+    let good = vec![int("near_end", 1, 60, "i16", &(-5i16).to_be_bytes(), -5)];
+    write_values(&sim, &good);
+    let mut all = good;
+    // DB1 is 64 bytes long: DBW64 is past it, 2 bytes after `near_end`, so
+    // the planner merges both into one block read.
+    all.push(int("past_end", 1, 64, "i16", &[0, 0], 0));
+    seed(&db, &sim.host(), &all);
+    let server = Server::start(&db);
+
+    server.wait("the offending tag marked bad", || {
+        (bad_states(&db) == vec![(0, None), (1, Some("address_out_of_range".into()))]).then_some(())
+    });
+    let good = &all[..1];
+    wait_for_values(&server, &db, good, 0, "a sample of the good neighbour");
+    // Once out of the plan the cycles succeed again.
+    server.wait("successful cycles", || {
+        let ok: i64 = open_db(&db)
+            .query_row("SELECT COUNT(*) FROM poll_cycle WHERE ok = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        (ok >= 3).then_some(())
+    });
+    assert!(sim.unknown_requests().is_empty());
+    server.stop();
+}

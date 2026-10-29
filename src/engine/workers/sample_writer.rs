@@ -215,11 +215,17 @@ fn write_samples_inner(conn: &Connection, batch: &SampleBatch) -> Result<(), any
     // Then schedule a config apply so the plan is rebuilt without them.
     if !batch.bad_tags.is_empty() {
         for b in &batch.bad_tags {
-            conn.execute(
+            let newly_bad = conn.execute(
                 "UPDATE tag SET bad = 1, bad_class = ?1, bad_detail = ?2, last_error_ts = ?3
-                 WHERE id = ?4",
+                 WHERE id = ?4 AND bad = 0",
                 rusqlite::params![b.bad_class.to_string(), b.detail, ci.finished_ts, b.tag_id],
             )?;
+            // Until the rebuilt plan drops the tag, every cycle reports it
+            // again. Scheduling the apply each time would keep pushing its
+            // debounce deadline back, so the plan would never be rebuilt.
+            if newly_bad == 0 {
+                continue;
+            }
             // Schedule plan rebuild for this tag's PLC + poll group
             let _ = crate::db::config_apply::schedule(
                 conn,

@@ -565,3 +565,131 @@ fn short_answers_record_nothing_and_mark_the_tags_bad() {
     assert!(sim.unknown_requests().is_empty());
     server.stop();
 }
+
+fn count_samples(db: &Path, tag: &str, since_us: i64) -> i64 {
+    open_db(db)
+        .query_row(
+            "SELECT COUNT(*) FROM sample s JOIN tag t ON t.id = s.tag_id
+             WHERE t.name = ?1 AND s.ts >= ?2",
+            rusqlite::params![tag, since_us],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// `status --format json` of the running server, the object of the PLC `sim`.
+fn plc_status(server: &Server, db: &Path) -> serde_json::Value {
+    let url = server.url();
+    let out = s7trace_ok(db, &["-r", url.as_str(), "status", "--format", "json"]);
+    let status: serde_json::Value = serde_json::from_str(out.trim()).expect("status json");
+    status["plcs"]
+        .as_array()
+        .and_then(|plcs| plcs.iter().find(|p| p["name"] == "sim"))
+        .unwrap_or_else(|| panic!("no PLC 'sim' in {status}"))
+        .clone()
+}
+
+/// The PLC dies between request and answer (it reads every Read Var and
+/// closes the socket, on each reconnect too) and later recovers. The gap is
+/// visible, not papered over: no samples are written during the outage,
+/// `sample-export` has none either, and `status` shows the PLC offline with
+/// the time of its last good cycle. The tags stay good (the link, not a tag,
+/// is at fault).
+#[test]
+fn a_mid_read_outage_is_a_gap_in_the_export_and_offline_in_status() {
+    let dir = TempDir::new("sim-server-gap");
+    let db = dir.path().join("s7trace.db");
+    let sim = Sim::start(sim_config());
+    let tags = tags();
+    write_values(&sim, &tags);
+    seed(&db, &sim.host(), &tags);
+    let server = Server::start(&db);
+    wait_for_values(&server, &db, &tags, 0, "samples of every tag");
+    assert_eq!(plc_status(&server, &db)["connectivity"], "online");
+
+    sim.drop_before_answering(usize::MAX / 2);
+    server.wait("the PLC offline", || {
+        (plc_state(&db).0 == "offline").then_some(())
+    });
+    let offline_seen = now_us();
+    let during = plc_status(&server, &db);
+    assert_eq!(during["connectivity"], "offline", "{during}");
+    assert!(
+        during["last_error"].as_str().is_some_and(|e| !e.is_empty()),
+        "{during}"
+    );
+    // Not "ok" and not "connected" even in the first seconds, while the last
+    // good cycle is still inside the staleness window.
+    assert_eq!(during["health"], "unavailable", "{during}");
+    assert_eq!(during["connected"], false, "{during}");
+    let last_ok = during["last_ok_ts"].as_i64().expect("last_ok_ts");
+    assert!(last_ok <= offline_seen, "{during}");
+    assert_eq!(count_samples(&db, "i16", offline_seen), 0);
+
+    // The outage goes on; nothing is recorded or invented meanwhile.
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    assert_eq!(count_samples(&db, "i16", offline_seen), 0);
+    assert!(sim.dropped_reads() >= 2, "reconnects were not attempted");
+    let later = plc_status(&server, &db);
+    assert_eq!(later["last_ok_ts"].as_i64(), Some(last_ok), "{later}");
+    assert!(
+        bad_states(&db).iter().all(|(bad, _)| *bad == 0),
+        "{:?}",
+        bad_states(&db)
+    );
+
+    // The PLC answers again.
+    sim.drop_before_answering(0);
+    let resumed_after = now_us();
+    wait_for_values(&server, &db, &tags, resumed_after, "samples after recovery");
+    server.wait("the PLC online again", || {
+        (plc_state(&db) == ("online".to_string(), None)).then_some(())
+    });
+
+    // The export has a hole where the outage was.
+    let url = server.url();
+    let out_file = dir.path().join("export.jsonl");
+    let out_arg = out_file.to_str().unwrap().to_string();
+    let until = (now_us() + 3_600_000_000).to_string();
+    let summary = s7trace_ok(
+        &db,
+        &[
+            "-r",
+            url.as_str(),
+            "--json",
+            "sample-export",
+            "--tag",
+            "i16",
+            "--since",
+            "0",
+            "--until",
+            until.as_str(),
+            "--out",
+            out_arg.as_str(),
+        ],
+    );
+    assert!(summary.contains("\"ok\":true"), "{summary}");
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&out_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let times: Vec<i64> = rows.iter().map(|r| r["ts"].as_i64().unwrap()).collect();
+    assert!(times.windows(2).all(|w| w[0] <= w[1]), "not in time order");
+    assert!(
+        times
+            .iter()
+            .all(|&t| t < offline_seen || t >= resumed_after),
+        "samples inside the outage"
+    );
+    let biggest_gap = times.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+    assert!(
+        biggest_gap >= 2_000_000,
+        "no gap of the outage's length: {biggest_gap} us"
+    );
+    // Before and after the outage, the recorded cadence is the poll period.
+    assert!(times.iter().any(|&t| t < offline_seen));
+    assert!(times.iter().any(|&t| t >= resumed_after));
+    assert!(sim.unknown_requests().is_empty());
+    server.stop();
+}

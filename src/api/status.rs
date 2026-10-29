@@ -265,7 +265,12 @@ pub(crate) fn handle_status(state: &ApiState) -> Response {
                         // "Connected" has to mean a running poller is getting
                         // data. A group that stopped seconds ago is not stale
                         // yet, but nothing is asking the PLC anything.
-                        let fresh = alive > 0 && known.iter().any(|g| !g.is_stale(now));
+                        // A PLC the poller has flagged offline is not "ok" for the
+                        // seconds its last good cycle is still inside the
+                        // staleness window.
+                        let fresh = alive > 0
+                            && connectivity != "offline"
+                            && known.iter().any(|g| !g.is_stale(now));
                         let plc_last_ok = h.plc_last_ok_ts(plc_id);
                         let last_error = known
                             .iter()

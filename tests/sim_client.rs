@@ -429,3 +429,31 @@ fn a_short_answer_is_an_error_not_an_empty_value() {
         }
     }
 }
+
+/// The PLC reads the request and closes the socket without answering, in a
+/// plain read and in a multi-read: a link failure, the client is not
+/// connected afterwards, and it reconnects.
+#[test]
+fn a_drop_between_request_and_answer_is_a_link_failure() {
+    for backend in BACKENDS {
+        let sim = Sim::start(two_dbs(480));
+        sim.write(1, 0, &[0xCA, 0xFE]);
+        let mut c = client(backend, &sim);
+        for multi in [false, true] {
+            sim.drop_before_answering(1);
+            let err = if multi {
+                c.read_multi(&[item(1, 0, 2), item(2, 0, 2)]).unwrap_err()
+            } else {
+                c.read_db(1, 0, 2).unwrap_err()
+            };
+            let what = format!("{backend:?}, multi={multi}");
+            assert!(err.is_link_failure(), "{what}: {err:?}");
+            assert!(!c.is_connected(), "{what}");
+
+            c.connect().unwrap();
+            assert_eq!(c.read_db(1, 0, 2).unwrap(), vec![0xCA, 0xFE], "{what}");
+        }
+        assert_eq!(sim.dropped_reads(), 2, "{backend:?}");
+        assert_no_unknown(&sim, backend);
+    }
+}

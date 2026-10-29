@@ -538,3 +538,30 @@ fn one_bad_item_in_a_multi_read_fails_only_its_tag() {
     assert!(sim.unknown_requests().is_empty());
     server.stop();
 }
+
+/// Answers whose data section is cut short are protocol errors: the tags
+/// they cover are marked bad, and no empty or zero value is recorded as good.
+#[test]
+fn short_answers_record_nothing_and_mark_the_tags_bad() {
+    let dir = TempDir::new("sim-server-short");
+    let db = dir.path().join("s7trace.db");
+    let sim = Sim::start(sim_config());
+    let tags = tags();
+    write_values(&sim, &tags);
+    sim.truncate_answers(Some(2));
+    seed(&db, &sim.host(), &tags);
+    let server = Server::start(&db);
+
+    server.wait("every tag marked bad as a protocol error", || {
+        bad_states(&db)
+            .iter()
+            .all(|b| *b == (1, Some("protocol_error".to_string())))
+            .then_some(())
+    });
+    let samples: i64 = open_db(&db)
+        .query_row("SELECT COUNT(*) FROM sample", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(samples, 0, "a short answer was recorded as a value");
+    assert!(sim.unknown_requests().is_empty());
+    server.stop();
+}

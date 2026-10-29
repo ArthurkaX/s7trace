@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -112,6 +112,11 @@ struct Shared {
     conns: Mutex<HashMap<u64, TcpStream>>,
     next_conn: AtomicU64,
     stopping: AtomicBool,
+    /// Read Var answers are cut to this many data bytes; `usize::MAX` = off.
+    answer_data_limit: AtomicUsize,
+    /// The next this many Read Var requests are read and never answered.
+    drop_reads: AtomicUsize,
+    dropped_reads: AtomicUsize,
 }
 
 /// A running simulator. Dropping it stops it.
@@ -155,6 +160,9 @@ impl Sim {
             conns: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(1),
             stopping: AtomicBool::new(false),
+            answer_data_limit: AtomicUsize::new(usize::MAX),
+            drop_reads: AtomicUsize::new(0),
+            dropped_reads: AtomicUsize::new(0),
         });
         let accept_shared = shared.clone();
         let acceptor = thread::Builder::new()
@@ -213,6 +221,26 @@ impl Sim {
             .into_iter()
             .filter(RequestLog::is_unknown)
             .collect()
+    }
+
+    /// Cut the data section of every Read Var answer to `limit` bytes (the
+    /// header lengths stay consistent), as a faulty CPU or gateway might:
+    /// below 4 bytes there is not even an item header. `None` answers whole.
+    pub fn truncate_answers(&self, limit: Option<usize>) {
+        self.shared
+            .answer_data_limit
+            .store(limit.unwrap_or(usize::MAX), Ordering::SeqCst);
+    }
+
+    /// Read the next `n` Read Var requests completely, then close the socket
+    /// without answering: the PLC dies mid-read.
+    pub fn drop_before_answering(&self, n: usize) {
+        self.shared.drop_reads.store(n, Ordering::SeqCst);
+    }
+
+    /// Read Var requests read and not answered so far.
+    pub fn dropped_reads(&self) -> usize {
+        self.shared.dropped_reads.load(Ordering::SeqCst)
     }
 
     pub fn clear_log(&self) {
@@ -329,7 +357,17 @@ fn serve(mut stream: TcpStream, conn: u64, shared: &Shared) -> io::Result<()> {
             COTP_DT if cotp_len == 2 && body[2] == COTP_EOT => {
                 let s7 = &body[3..];
                 let (kind, response) = handle_s7(s7, shared, &mut pdu);
-                log(shared, conn, kind, s7.len(), response.len(), pdu);
+                log(shared, conn, kind.clone(), s7.len(), response.len(), pdu);
+                if matches!(kind, PduKind::ReadVar { .. })
+                    && shared
+                        .drop_reads
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok()
+                {
+                    shared.dropped_reads.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.shutdown(Shutdown::Both);
+                    return Ok(());
+                }
                 send(&mut stream, &wrap_dt(&response))?;
             }
             other => {
@@ -469,8 +507,9 @@ fn handle_s7(s7: &[u8], shared: &Shared, pdu: &mut u16) -> (PduKind, Vec<u8>) {
             )
         }
         FN_READ_VAR if data_len == 0 => match read_var(params, shared) {
-            Ok((items, return_codes, data)) => {
+            Ok((items, return_codes, mut data)) => {
                 let answered = return_codes.len();
+                data.truncate(shared.answer_data_limit.load(Ordering::SeqCst));
                 let response = ack_data(pdu_ref, &[FN_READ_VAR, answered as u8], &data, 0, 0);
                 if s7.len() > *pdu as usize || response.len() > *pdu as usize {
                     return unsupported(

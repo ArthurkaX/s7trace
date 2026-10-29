@@ -179,7 +179,9 @@ impl PlcClient for Turbo7Client {
                 self.inner = None;
             }
         }
-        res.map_err(|e| plc_error_from_turbos7(&e))
+        let data = res.map_err(|e| plc_error_from_turbos7(&e))?;
+        short_answer_check(db, start, len, data.len())?;
+        Ok(data)
     }
 
     fn read_multi(&mut self, items: &[ReadItem]) -> Result<Vec<ReadResult>, PlcError> {
@@ -279,7 +281,10 @@ impl PlcClient for Turbo7Client {
                 // An item error is that item's: the others keep their data.
                 all_results.extend(batch.iter().zip(results).map(|(item, r)| {
                     if r.success {
-                        ReadResult::ok(item.clone(), r.data)
+                        match short_answer_check(item.db_num, item.start, item.len, r.data.len()) {
+                            Ok(()) => ReadResult::ok(item.clone(), r.data),
+                            Err(e) => ReadResult::failed(item.clone(), e),
+                        }
                     } else {
                         let code = r.error_code.unwrap_or(0);
                         ReadResult::failed(
@@ -305,6 +310,19 @@ impl PlcClient for Turbo7Client {
             "{}:{} (rack={}, slot={})",
             self.host, self.port, self.rack, self.slot
         )
+    }
+}
+
+/// turbos7 hands back whatever data section the answer carries, empty for
+/// an answer without one, so a CPU or gateway that cuts the answer short
+/// would otherwise record an empty or partial read as a good value.
+fn short_answer_check(db: u16, start: usize, wanted: usize, got: usize) -> Result<(), PlcError> {
+    if got == wanted {
+        Ok(())
+    } else {
+        Err(PlcError::ProtocolError(format!(
+            "short answer for DB{db} @{start}: {got} of {wanted} bytes"
+        )))
     }
 }
 

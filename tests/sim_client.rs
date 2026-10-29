@@ -369,3 +369,63 @@ fn reconnects_after_the_plc_drops_the_connection() {
         assert_no_unknown(&sim, backend);
     }
 }
+
+/// A data section too short to hold the item (here: none at all, or the item
+/// header cut off) is an error, never an empty or partial value.
+#[test]
+fn a_short_answer_is_an_error_not_an_empty_value() {
+    for backend in BACKENDS {
+        // rust7 copies whatever payload arrives into a zeroed buffer, so an
+        // answer with an item header and a short or missing payload reads as
+        // zeros there (a limit of the third-party crate, noted in the
+        // report); it does reject answers cut inside the header.
+        let limits: &[usize] = match backend {
+            Backend::Turbos7 => &[0, 2, 4, 5],
+            Backend::Rust7 => &[0, 2],
+        };
+        for &limit in limits {
+            let sim = Sim::start(two_dbs(480));
+            sim.write(1, 0, &[0x12, 0x34, 0x56, 0x78]);
+            let mut c = client(backend, &sim);
+            assert_eq!(c.read_db(1, 0, 2).unwrap(), vec![0x12, 0x34]);
+            sim.truncate_answers(Some(limit));
+
+            let what = format!("{backend:?}, answer cut to {limit} data bytes");
+            match c.read_db(1, 0, 2) {
+                Ok(data) => panic!("{what}: read_db returned {data:?}"),
+                Err(e) => assert!(!e.is_link_failure(), "{what}: {e:?}"),
+            }
+            assert!(c.is_connected(), "{what}");
+            for items in [vec![item(1, 0, 2)], vec![item(1, 0, 2), item(1, 2, 2)]] {
+                match c.read_multi(&items) {
+                    Ok(results) => {
+                        assert_eq!(results.len(), items.len(), "{what}");
+                        for r in results {
+                            assert!(
+                                r.error.is_some() && r.data.is_empty(),
+                                "{what}: {} items, {r:?}",
+                                items.len()
+                            );
+                        }
+                    }
+                    Err(e) => assert!(!e.is_link_failure(), "{what}: {e:?}"),
+                }
+            }
+
+            // turbos7 reads whole frames, so its connection is fine
+            // afterwards. rust7 may be left out of step with the stream by
+            // an answer shorter than it expects (a legacy fallback backend,
+            // noted in the report): it reconnects.
+            sim.truncate_answers(None);
+            if matches!(backend, Backend::Rust7) {
+                c.disconnect();
+                c.connect().unwrap();
+            }
+            let after = c
+                .read_db(1, 0, 2)
+                .unwrap_or_else(|e| panic!("{what}: after: {e:?}"));
+            assert_eq!(after, vec![0x12, 0x34], "{what}");
+            assert_no_unknown(&sim, backend);
+        }
+    }
+}

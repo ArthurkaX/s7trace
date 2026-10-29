@@ -155,7 +155,7 @@ cargo build --release
 ```
 
 The main binary is written to `target/release/s7trace` (`s7trace.exe` on
-Windows). The build also produces `s7mock`, a mock PLC server used for testing.
+Windows).
 
 Release builds for Windows (x86_64) and Linux (x86_64, statically linked) are
 on the [releases page](https://github.com/ArthurkaX/s7trace/releases).

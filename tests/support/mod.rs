@@ -17,18 +17,24 @@ pub const WAIT: Duration = Duration::from_secs(30);
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_s7trace");
 
-/// Poll `check` every 50 ms until it returns `Some`, or panic after `timeout`.
-pub fn wait_for<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> Option<T>) -> T {
+/// Poll `check` every 50 ms until it returns `Some`, or give up after `timeout`.
+pub fn poll_until<T>(timeout: Duration, mut check: impl FnMut() -> Option<T>) -> Option<T> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(v) = check() {
-            return v;
+            return Some(v);
         }
         if Instant::now() >= deadline {
-            panic!("timed out after {timeout:?} waiting for {what}");
+            return None;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Like [`poll_until`], but panic on timeout.
+pub fn wait_for<T>(what: &str, timeout: Duration, check: impl FnMut() -> Option<T>) -> T {
+    poll_until(timeout, check)
+        .unwrap_or_else(|| panic!("timed out after {timeout:?} waiting for {what}"))
 }
 
 /// A free TCP port on 127.0.0.1. The port is released before returning, so
@@ -167,6 +173,19 @@ impl Server {
 
     pub fn log_text(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// [`wait_for`] with [`WAIT`], showing the end of the server log on timeout.
+    pub fn wait<T>(&self, what: &str, check: impl FnMut() -> Option<T>) -> T {
+        poll_until(WAIT, check).unwrap_or_else(|| {
+            let log = self.log_text();
+            let tail: Vec<&str> = log.lines().rev().take(40).collect();
+            let tail: Vec<&str> = tail.into_iter().rev().collect();
+            panic!(
+                "timed out after {WAIT:?} waiting for {what}; server log tail:\n{}",
+                tail.join("\n")
+            )
+        })
     }
 
     /// Stop with SIGTERM (Unix) and wait for a clean exit.

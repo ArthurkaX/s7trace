@@ -1,0 +1,441 @@
+//! The `s7trace` server binary (default backend, turbos7) and the remote CLI
+//! against the S7 simulator.
+
+mod support;
+
+use rusqlite::OptionalExtension;
+use std::path::Path;
+use support::s7sim::{Sim, SimConfig};
+use support::{admin_sql, now_us, open_db, s7trace, s7trace_ok, Server, TempDir};
+
+fn sim_config() -> SimConfig {
+    SimConfig {
+        dbs: vec![(1, 64), (2, 64)],
+        ..SimConfig::default()
+    }
+}
+
+/// A tag of the seeded configuration, the bytes the simulator holds for it
+/// and the value s7trace must record.
+struct Tag {
+    name: &'static str,
+    db: u16,
+    byte: usize,
+    bit: Option<u8>,
+    data_type: &'static str,
+    bytes: Vec<u8>,
+    vi: Option<i64>,
+    vf: Option<f64>,
+}
+
+impl Tag {
+    fn address(&self) -> String {
+        match (self.bit, self.bytes.len()) {
+            (Some(bit), _) => format!("DB{}.DBX{}.{bit}", self.db, self.byte),
+            (None, 2) => format!("DB{}.DBW{}", self.db, self.byte),
+            _ => format!("DB{}.DBD{}", self.db, self.byte),
+        }
+    }
+
+    fn size(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+fn int(
+    name: &'static str,
+    db: u16,
+    byte: usize,
+    data_type: &'static str,
+    bytes: &[u8],
+    v: i64,
+) -> Tag {
+    Tag {
+        name,
+        db,
+        byte,
+        bit: None,
+        data_type,
+        bytes: bytes.to_vec(),
+        vi: Some(v),
+        vf: None,
+    }
+}
+
+fn bit(name: &'static str, db: u16, byte: usize, bit: u8, byte_value: u8) -> Tag {
+    Tag {
+        name,
+        db,
+        byte,
+        bit: Some(bit),
+        data_type: "bool",
+        bytes: vec![byte_value],
+        vi: Some(((byte_value >> bit) & 1) as i64),
+        vf: None,
+    }
+}
+
+/// Every type s7trace supports, over two DBs. The two DB1.DBX0 bits share
+/// one byte; `write_values` writes it once.
+fn tags() -> Vec<Tag> {
+    vec![
+        bit("bit_on", 1, 0, 2, 0b0000_0101),
+        bit("bit_off", 1, 0, 1, 0b0000_0101),
+        int("i16", 1, 2, "i16", &(-12345i16).to_be_bytes(), -12345),
+        int("u16", 1, 4, "u16", &54321u16.to_be_bytes(), 54321),
+        int(
+            "i32",
+            1,
+            8,
+            "i32",
+            &(-123_456_789i32).to_be_bytes(),
+            -123_456_789,
+        ),
+        int(
+            "u32",
+            2,
+            0,
+            "u32",
+            &3_000_000_000u32.to_be_bytes(),
+            3_000_000_000,
+        ),
+        Tag {
+            name: "f32",
+            db: 2,
+            byte: 4,
+            bit: None,
+            data_type: "f32",
+            bytes: (-1234.5f32).to_be_bytes().to_vec(),
+            vi: None,
+            vf: Some(-1234.5),
+        },
+        bit("bit_high", 2, 9, 7, 0b1000_0000),
+    ]
+}
+
+fn write_values(sim: &Sim, tags: &[Tag]) {
+    for t in tags {
+        sim.write(t.db, t.byte, &t.bytes);
+    }
+}
+
+/// Seed one PLC, one 100 ms poll group, `tags` with the periodic hook in an
+/// enabled metric set, and an active dataset, all through `admin-sql`.
+fn seed(db: &Path, plc_host: &str, tags: &[Tag]) {
+    let now = now_us();
+    let tag_rows: Vec<String> = tags
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let bit = t.bit.map_or("NULL".to_string(), |b| b.to_string());
+            format!(
+                "({id}, 1, '{name}', '{addr}', {db}, {byte}, {bit}, {size}, '{ty}', 'state', 1, \
+                 'periodic', 'periodic', 1, 0, 1, 0, 'pending', {now}, {now})",
+                id = i + 1,
+                name = t.name,
+                addr = t.address(),
+                db = t.db,
+                byte = t.byte,
+                size = t.size(),
+                ty = t.data_type,
+            )
+        })
+        .collect();
+    let set_rows: Vec<String> = (1..=tags.len())
+        .map(|id| format!("(1, {id}, 1, {now})"))
+        .collect();
+    admin_sql(
+        db,
+        &format!(
+            "INSERT INTO plc (id, name, host, rack, slot, enabled) VALUES (1, 'sim', '{plc_host}', 0, 2, 1);
+             INSERT INTO poll_group (id, name, period_ms, enabled) VALUES (1, 'fast', 100, 1);
+             INSERT INTO metric_set (id, plc_id, name, enabled, created_ts, updated_ts)
+                 VALUES (1, 1, 'all', 1, {now}, {now});
+             INSERT INTO tag (id, plc_id, name, address, db_num, byte_offset, bit_offset, byte_size,
+                 data_type, value_role, poll_group_id, store_mode, storage_hook, enabled, bad,
+                 desired_version, applied_version, apply_state, created_ts, updated_ts)
+                 VALUES {tags};
+             INSERT INTO metric_set_tag (metric_set_id, tag_id, plc_id, created_ts) VALUES {sets};
+             INSERT INTO dataset (id, plc_id, name, state, started_ts, created_ts, updated_ts)
+                 VALUES (1, 1, 'sim_test', 'active', {now}, {now}, {now});
+             INSERT INTO dataset_metric_set (dataset_id, metric_set_id, plc_id, created_ts)
+                 VALUES (1, 1, 1, {now});",
+            tags = tag_rows.join(",\n"),
+            sets = set_rows.join(", "),
+        ),
+    );
+}
+
+/// The newest sample of a tag at or after `since_us`: (vi, vf).
+fn latest_sample(
+    conn: &rusqlite::Connection,
+    tag: &str,
+    since_us: i64,
+) -> Option<(Option<i64>, Option<f64>)> {
+    conn.query_row(
+        "SELECT s.vi, s.vf FROM sample s JOIN tag t ON t.id = s.tag_id
+         WHERE t.name = ?1 AND s.ts >= ?2 ORDER BY s.rowid DESC LIMIT 1",
+        rusqlite::params![tag, since_us],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .unwrap()
+}
+
+/// Wait until every tag has a sample at or after `since_us` carrying the
+/// value it must have.
+fn wait_for_values(server: &Server, db: &Path, tags: &[Tag], since_us: i64, what: &str) {
+    let conn = open_db(db);
+    server.wait(what, || {
+        tags.iter()
+            .all(|t| latest_sample(&conn, t.name, since_us) == Some((t.vi, t.vf)))
+            .then_some(())
+    });
+}
+
+/// (bad, bad_class) of every tag.
+fn bad_states(db: &Path) -> Vec<(i64, Option<String>)> {
+    let conn = open_db(db);
+    let mut stmt = conn
+        .prepare("SELECT bad, bad_class FROM tag ORDER BY id")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    rows
+}
+
+#[test]
+fn records_every_type_and_follows_changes() {
+    let dir = TempDir::new("sim-server-record");
+    let db = dir.path().join("s7trace.db");
+    let sim = Sim::start(sim_config());
+    let tags = tags();
+    write_values(&sim, &tags);
+    seed(&db, &sim.host(), &tags);
+    let server = Server::start(&db);
+
+    wait_for_values(&server, &db, &tags, 0, "samples of every tag");
+
+    // A changed value reaches a new sample.
+    let changed = [
+        int("i16", 1, 2, "i16", &4321i16.to_be_bytes(), 4321),
+        int("u32", 2, 0, "u32", &7u32.to_be_bytes(), 7),
+        bit("bit_high", 2, 9, 7, 0),
+    ];
+    let since = now_us();
+    write_values(&sim, &changed);
+    wait_for_values(
+        &server,
+        &db,
+        &changed,
+        since,
+        "samples with the changed values",
+    );
+
+    assert!(
+        bad_states(&db).iter().all(|(bad, _)| *bad == 0),
+        "{:?}",
+        bad_states(&db)
+    );
+    let unknown = sim.unknown_requests();
+    assert!(unknown.is_empty(), "unknown PDUs: {unknown:#?}");
+    server.stop();
+}
+
+/// (connectivity, last_error) of the PLC.
+fn plc_state(db: &Path) -> (String, Option<String>) {
+    open_db(db)
+        .query_row(
+            "SELECT connectivity, last_error FROM plc WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+/// A lost link is a PLC state, not a tag fault: s7trace marks the PLC
+/// offline and records the failed cycles as `disconnected`, but leaves the
+/// tags good (marking them bad would drop them from the read plan).
+#[test]
+fn records_the_link_loss_and_resumes_when_the_plc_returns() {
+    let dir = TempDir::new("sim-server-reconnect");
+    let db = dir.path().join("s7trace.db");
+    let sim = Sim::start(sim_config());
+    let port = sim.port();
+    let tags = tags();
+    write_values(&sim, &tags);
+    seed(&db, &sim.host(), &tags);
+    let server = Server::start(&db);
+    wait_for_values(&server, &db, &tags, 0, "samples of every tag");
+    assert_eq!(plc_state(&db), ("online".to_string(), None));
+    assert!(sim.unknown_requests().is_empty());
+
+    let stopped = now_us();
+    sim.stop();
+    server.wait("the PLC offline with a disconnected error", || {
+        let (connectivity, error) = plc_state(&db);
+        (connectivity == "offline" && error.is_some_and(|e| e.starts_with("disconnected:")))
+            .then_some(())
+    });
+    let failed: i64 = open_db(&db)
+        .query_row(
+            "SELECT COUNT(*) FROM poll_cycle WHERE ok = 0 AND error LIKE 'disconnected:%' AND started_ts >= ?1",
+            [stopped],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(failed >= 1, "no failed poll cycle recorded");
+    assert!(
+        bad_states(&db).iter().all(|(bad, _)| *bad == 0),
+        "{:?}",
+        bad_states(&db)
+    );
+
+    // The PLC comes back on the same port, with its memory set again.
+    let since = now_us();
+    let sim = Sim::start_on(port, sim_config());
+    write_values(&sim, &tags);
+    wait_for_values(&server, &db, &tags, since, "samples after the PLC returned");
+    server.wait("the PLC online again", || {
+        (plc_state(&db) == ("online".to_string(), None)).then_some(())
+    });
+    assert!(bad_states(&db).iter().all(|(bad, _)| *bad == 0));
+    assert!(sim.unknown_requests().is_empty());
+    server.stop();
+    sim.stop();
+}
+
+/// What `scripts/e2e-remote.sh` checks, with a live PLC instead of none.
+#[test]
+fn remote_cli_against_a_live_plc() {
+    let dir = TempDir::new("sim-server-remote");
+    let db = dir.path().join("s7trace.db");
+    let sim = Sim::start(sim_config());
+    sim.write(1, 0, &(-321i16).to_be_bytes());
+    sim.write(1, 10, &[0b0000_0010]);
+    admin_sql(
+        &db,
+        &format!(
+            "INSERT INTO plc (name, host, rack, slot, enabled) VALUES ('test_plc', '{}', 0, 2, 1);
+             INSERT INTO poll_group (name, period_ms, enabled) VALUES ('fast', 100, 1);",
+            sim.host()
+        ),
+    );
+    let server = Server::start(&db);
+    let url = server.url();
+    let remote = |args: &[&str]| {
+        let mut all = vec!["-r", url.as_str(), "--remote-timeout-ms", "10000"];
+        all.extend_from_slice(args);
+        all.into_iter().map(String::from).collect::<Vec<_>>()
+    };
+    let run_ok = |args: &[&str]| {
+        let args = remote(args);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        s7trace_ok(&db, &args)
+    };
+
+    let status = run_ok(&["status", "--format", "json"]);
+    assert!(status.contains("\"service\":\"s7trace\""), "{status}");
+
+    for (name, address, ty) in [
+        ("counter.entries", "DB1.DBW0", "i16"),
+        ("flag.section_run", "DB1.DBX10.1", "bool"),
+    ] {
+        let out = run_ok(&[
+            "tag-add",
+            "--plc",
+            "test_plc",
+            "--name",
+            name,
+            "--address",
+            address,
+            "--type",
+            ty,
+            "--poll-group",
+            "fast",
+            "--storage-hook",
+            "on_change",
+        ]);
+        assert!(
+            out.contains("success") && !out.contains("bad_class"),
+            "{name}: {out}"
+        );
+    }
+
+    // A DB the PLC does not have is refused with the item error.
+    let args = remote(&[
+        "tag-add",
+        "--plc",
+        "test_plc",
+        "--name",
+        "missing",
+        "--address",
+        "DB77.DBW0",
+        "--type",
+        "i16",
+        "--poll-group",
+        "fast",
+    ]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = s7trace(&db, &args);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("bad_class=address_out_of_range"), "{text}");
+
+    let status = run_ok(&["status", "--format", "json"]);
+    assert!(status.contains("\"tags\""), "{status}");
+
+    let read = run_ok(&[
+        "--json",
+        "read",
+        "--plc",
+        "test_plc",
+        "--address",
+        "DB1.DBW0",
+        "--type",
+        "i16",
+    ]);
+    assert!(
+        read.contains("\"ok\":true") && read.contains("\"value_i\":-321"),
+        "{read}"
+    );
+
+    // Tags as stored: the two good ones not bad, the missing DB bad.
+    let conn = open_db(&db);
+    let mut stmt = conn
+        .prepare("SELECT name, bad, COALESCE(bad_class, '-') FROM tag ORDER BY id")
+        .unwrap();
+    let rows: Vec<(String, i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("counter.entries".into(), 0, "-".into()),
+            ("flag.section_run".into(), 0, "-".into()),
+            ("missing".into(), 1, "address_out_of_range".into()),
+        ]
+    );
+    // Every queued command ran: none pending.
+    let pending: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM command_request WHERE state IN ('pending', 'running')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, 0);
+
+    let unknown = sim.unknown_requests();
+    assert!(unknown.is_empty(), "unknown PDUs: {unknown:#?}");
+    server.stop();
+}

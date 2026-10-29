@@ -20,7 +20,7 @@
 //!
 //! `sample_rollup` and `event_marker` (which also holds the `state_duration`
 //! intervals; there is no separate state-interval table) have their own
-//! horizons, `rollup_cutoff_days` and `event_cutoff_days`, both 365 by default.
+//! horizons, `rollup_cutoff_days` and `event_cutoff_days`, both 60 days (two months) by default.
 //! Rollups are the compact long-term form of samples, so they outlive them by
 //! design; neither depends on the sample cutoff. The newest `server_*` and
 //! `collection_*` marker of each PLC is never deleted: startup reads it to
@@ -991,7 +991,7 @@ mod tests {
     fn rollups_and_events_default_to_a_year() {
         let conn = fixture();
         let p = load_summary_policy(&conn).unwrap();
-        assert_eq!((p.rollup_days, p.event_days), (Some(365), Some(365)));
+        assert_eq!((p.rollup_days, p.event_days), (Some(60), Some(60)));
     }
 
     #[test]
@@ -1002,7 +1002,7 @@ mod tests {
             .unwrap();
         let now = 1000 * DAY;
         add_rollup(&conn, now - 400 * DAY); // past the rollup horizon
-        add_rollup(&conn, now - 100 * DAY); // past samples, inside rollups
+        add_rollup(&conn, now - 45 * DAY); // past samples, inside rollups
         add_rollup(&conn, now - DAY);
         let t = pass(&conn, now);
         assert_eq!(t.rollups, 1);

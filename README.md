@@ -335,7 +335,10 @@ s7trace -r 127.0.0.1 sql "SELECT date(day_ts / 1000000, 'unixepoch') AS day, plc
 
 `sample_rollup` and `event_marker` (which also holds the `state_duration`
 intervals) are pruned in the same pass, each on its own window. Both default to
-365 days, and 0 keeps one forever:
+60 days (two months), and 0 keeps one forever. A database upgraded from before
+this default existed gets it too: the first pass after the upgrade deletes
+rollups and events older than 60 days, so raise the windows first if you need
+more:
 
 ```sh
 s7trace -r s7trace-site.example history-policy --rollup-days 730 --event-days 365

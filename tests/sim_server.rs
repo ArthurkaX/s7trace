@@ -693,3 +693,204 @@ fn a_mid_read_outage_is_a_gap_in_the_export_and_offline_in_status() {
     assert!(sim.unknown_requests().is_empty());
     server.stop();
 }
+
+fn f32_tag(name: &'static str, byte: usize, v: f32) -> Tag {
+    Tag {
+        name,
+        db: 2,
+        byte,
+        bit: None,
+        data_type: "f32",
+        bytes: v.to_be_bytes().to_vec(),
+        vi: None,
+        vf: Some(v as f64),
+    }
+}
+
+/// Export every tag of the PLC with `sample-export` into a JSON Lines file
+/// and return the rows per tag name.
+fn export_rows(
+    server: &Server,
+    db: &Path,
+    dir: &Path,
+    names: &[&str],
+) -> std::collections::HashMap<String, Vec<serde_json::Value>> {
+    let url = server.url();
+    let out_file = dir.join("export-all.jsonl");
+    let out_arg = out_file.to_str().unwrap().to_string();
+    let until = (now_us() + 3_600_000_000).to_string();
+    let mut args = vec!["-r", url.as_str(), "--json", "sample-export"];
+    for n in names {
+        args.extend(["--tag", n]);
+    }
+    args.extend([
+        "--since",
+        "0",
+        "--until",
+        until.as_str(),
+        "--out",
+        out_arg.as_str(),
+    ]);
+    s7trace_ok(db, &args);
+    let mut by_tag: std::collections::HashMap<String, Vec<serde_json::Value>> = Default::default();
+    for line in std::fs::read_to_string(&out_file).unwrap().lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        by_tag
+            .entry(row["tag"].as_str().unwrap().to_string())
+            .or_default()
+            .push(row);
+    }
+    by_tag
+}
+
+#[test]
+fn edge_values_round_trip_through_recording_and_export() {
+    let dir = TempDir::new("sim-server-edges");
+    let db = dir.path().join("s7trace.db");
+    let sim = Sim::start(SimConfig {
+        dbs: vec![(1, 64), (2, 128)],
+        ..SimConfig::default()
+    });
+    let tags = vec![
+        int(
+            "i16_min",
+            1,
+            0,
+            "i16",
+            &i16::MIN.to_be_bytes(),
+            i16::MIN as i64,
+        ),
+        int(
+            "i16_max",
+            1,
+            2,
+            "i16",
+            &i16::MAX.to_be_bytes(),
+            i16::MAX as i64,
+        ),
+        int("i16_m1", 1, 4, "i16", &(-1i16).to_be_bytes(), -1),
+        int(
+            "u16_max",
+            1,
+            6,
+            "u16",
+            &u16::MAX.to_be_bytes(),
+            u16::MAX as i64,
+        ),
+        int("u16_0", 1, 8, "u16", &0u16.to_be_bytes(), 0),
+        int(
+            "i32_min",
+            1,
+            10,
+            "i32",
+            &i32::MIN.to_be_bytes(),
+            i32::MIN as i64,
+        ),
+        int(
+            "i32_max",
+            1,
+            14,
+            "i32",
+            &i32::MAX.to_be_bytes(),
+            i32::MAX as i64,
+        ),
+        int(
+            "u32_max",
+            1,
+            18,
+            "u32",
+            &u32::MAX.to_be_bytes(),
+            u32::MAX as i64,
+        ),
+        int(
+            "u32_hi",
+            1,
+            22,
+            "u32",
+            &0x8000_0000u32.to_be_bytes(),
+            0x8000_0000,
+        ),
+        bit("bit0_of_ff", 1, 30, 0, 0xFF),
+        bit("bit7_of_80", 1, 31, 7, 0x80),
+        bit("bit7_of_7f", 1, 32, 7, 0x7F),
+        f32_tag("f32_max", 0, f32::MAX),
+        f32_tag("f32_min", 4, f32::MIN),
+        f32_tag("f32_tiny", 8, f32::MIN_POSITIVE),
+        f32_tag("f32_denorm", 12, f32::from_bits(1)),
+        f32_tag("f32_negzero", 16, -0.0),
+        f32_tag("f32_pi", 20, std::f32::consts::PI),
+        f32_tag("f32_inf", 24, f32::INFINITY),
+        f32_tag("f32_ninf", 28, f32::NEG_INFINITY),
+        f32_tag("f32_nan", 32, f32::NAN),
+    ];
+    write_values(&sim, &tags);
+    seed(&db, &sim.host(), &tags);
+    let server = Server::start(&db);
+    let names: Vec<&str> = tags.iter().map(|t| t.name).collect();
+    server.wait("3 samples of every tag", || {
+        names
+            .iter()
+            .all(|n| count_samples(&db, n, 0) >= 3)
+            .then_some(())
+    });
+    let by_tag = export_rows(&server, &db, dir.path(), &names);
+    for t in &tags {
+        let rows = by_tag.get(t.name).map(Vec::as_slice).unwrap_or_default();
+        assert!(rows.len() >= 3, "{}: {} rows", t.name, rows.len());
+        for r in rows {
+            let (vi, vf) = (&r["vi"], &r["vf"]);
+            match t.name {
+                // JSON has no infinity or NaN: strings stand for them.
+                "f32_inf" => assert_eq!(
+                    (vi, vf),
+                    (&serde_json::Value::Null, &"Infinity".into()),
+                    "{r}"
+                ),
+                "f32_ninf" => assert_eq!(
+                    (vi, vf),
+                    (&serde_json::Value::Null, &"-Infinity".into()),
+                    "{r}"
+                ),
+                "f32_nan" => assert_eq!((vi, vf), (&serde_json::Value::Null, &"NaN".into()), "{r}"),
+                _ => {
+                    assert_eq!(vi.as_i64(), t.vi, "{}: {r}", t.name);
+                    assert_eq!(vf.as_f64(), t.vf, "{}: {r}", t.name);
+                }
+            }
+        }
+    }
+
+    // CSV from the local database spells the same values the same way.
+    let csv = s7trace_ok(
+        &db,
+        &[
+            "sample-export",
+            "--local-db",
+            "--tag",
+            "f32_inf",
+            "--tag",
+            "f32_ninf",
+            "--tag",
+            "f32_nan",
+            "--tag",
+            "f32_pi",
+            "--since",
+            "0",
+            "--until",
+            &(now_us() + 3_600_000_000).to_string(),
+            "--format",
+            "csv",
+        ],
+    );
+    let mut seen = std::collections::HashMap::new();
+    for line in csv.lines().skip(1) {
+        let f: Vec<&str> = line.split(',').collect();
+        seen.insert(f[3].to_string(), (f[5].to_string(), f[6].to_string()));
+    }
+    let want = |vf: &str| ("".to_string(), vf.to_string());
+    assert_eq!(seen["f32_inf"], want("Infinity"));
+    assert_eq!(seen["f32_ninf"], want("-Infinity"));
+    assert_eq!(seen["f32_nan"], want("NaN"));
+    assert_eq!(seen["f32_pi"], want("3.1415927410125732"));
+    server.stop();
+}

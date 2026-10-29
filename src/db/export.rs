@@ -23,6 +23,21 @@ pub struct ExportRow {
     pub span_id: Option<i64>,
 }
 
+impl ExportRow {
+    /// How an F32 sample the plain `vf` number cannot carry is written:
+    /// `"Infinity"`, `"-Infinity"`, or `"NaN"`. JSON has no such numbers
+    /// (serde writes them as `null`) and SQLite stores NaN as NULL, so a row
+    /// with neither `vi` nor `vf` is a NaN: every other decoded value has one.
+    pub fn vf_special(&self) -> Option<&'static str> {
+        match (self.vi, self.vf) {
+            (None, None) => Some("NaN"),
+            (_, Some(f)) if f == f64::INFINITY => Some("Infinity"),
+            (_, Some(f)) if f == f64::NEG_INFINITY => Some("-Infinity"),
+            _ => None,
+        }
+    }
+}
+
 /// A tag as an export names it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportTag {
@@ -202,6 +217,31 @@ mod tests {
         }
         assert_eq!(seen, (0..25).collect::<Vec<_>>());
         assert_eq!(pages, 7);
+    }
+
+    #[test]
+    fn non_finite_floats_have_a_name() {
+        let row = |vi, vf| ExportRow {
+            rowid: 1,
+            ts: 1,
+            vi,
+            vf,
+            dataset_id: 1,
+            cycle_id: None,
+            span_id: None,
+        };
+        assert_eq!(
+            row(None, Some(f64::INFINITY)).vf_special(),
+            Some("Infinity")
+        );
+        assert_eq!(
+            row(None, Some(f64::NEG_INFINITY)).vf_special(),
+            Some("-Infinity")
+        );
+        // SQLite stores NaN as NULL: an F32 row with no value at all.
+        assert_eq!(row(None, None).vf_special(), Some("NaN"));
+        assert_eq!(row(None, Some(-1.5)).vf_special(), None);
+        assert_eq!(row(Some(0), None).vf_special(), None);
     }
 
     #[test]

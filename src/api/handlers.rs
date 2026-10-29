@@ -182,15 +182,12 @@ pub(crate) fn handle_export(db: &Arc<Mutex<Connection>>, query: &[(String, Strin
     let rows: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|r| {
-            serde_json::json!([
-                r.rowid,
-                r.ts,
-                r.vi,
-                r.vf,
-                r.dataset_id,
-                r.cycle_id,
-                r.span_id
-            ])
+            // An infinity is a string here: a JSON number cannot hold it.
+            let vf = match r.vf_special() {
+                Some(s) if s != "NaN" => serde_json::Value::from(s),
+                _ => serde_json::json!(r.vf),
+            };
+            serde_json::json!([r.rowid, r.ts, r.vi, vf, r.dataset_id, r.cycle_id, r.span_id])
         })
         .collect();
     Response::json(serde_json::json!({

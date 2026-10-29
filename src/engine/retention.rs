@@ -18,6 +18,15 @@
 //! cutoff did nothing until a collection stop allowed `history-clean`. Samples go first in each pass, so
 //! the cycles and spans they referenced become eligible in the same pass.
 //!
+//! `sample_rollup` and `event_marker` (which also holds the `state_duration`
+//! intervals; there is no separate state-interval table) have their own
+//! horizons, `rollup_cutoff_days` and `event_cutoff_days`, both 365 by default.
+//! Rollups are the compact long-term form of samples, so they outlive them by
+//! design; neither depends on the sample cutoff. The newest `server_*` and
+//! `collection_*` marker of each PLC is never deleted: startup reads it to
+//! reconstruct how the previous run ended. Markers go before cycles in a pass,
+//! since a marker still pointing at a cycle keeps that cycle.
+//!
 //! Before deleting anything, each pass writes the daily `poll_cycle_daily`
 //! summary (see [`crate::engine::cycle_daily`]), so thinned cycle history still
 //! says how much polling there was.
@@ -188,6 +197,161 @@ pub fn sweep_samples(
     deleted
 }
 
+/// Horizons for `sample_rollup` and `event_marker`, as read from
+/// `history_cleanup_policy`. Each is `None` when that table is kept forever.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SummaryPolicy {
+    pub rollup_days: Option<i64>,
+    pub event_days: Option<i64>,
+    /// Rows per DELETE statement.
+    pub batch_rows: i64,
+}
+
+/// The global rollup and event policy, or `None` when retention is disabled.
+pub fn load_summary_policy(conn: &Connection) -> Option<SummaryPolicy> {
+    conn.query_row(
+        "SELECT rollup_cutoff_days, event_cutoff_days, delete_batch_rows
+         FROM history_cleanup_policy
+         WHERE poll_group_id IS NULL AND enabled = 1",
+        [],
+        |r| {
+            Ok(SummaryPolicy {
+                rollup_days: r.get::<_, Option<i64>>(0)?.filter(|d| *d > 0),
+                event_days: r.get::<_, Option<i64>>(1)?.filter(|d| *d > 0),
+                batch_rows: r.get::<_, i64>(2)?.clamp(100, 100_000),
+            })
+        },
+    )
+    .ok()
+}
+
+/// Delete up to `max_batches` batches of rollups whose window started more
+/// than `days` ago, returning the count. Walks one dataset at a time so each
+/// DELETE is a range on `ix_sample_rollup_dataset_window`.
+pub fn sweep_rollups(
+    conn: &Connection,
+    days: i64,
+    batch_rows: i64,
+    now_us: i64,
+    max_batches: u32,
+) -> i64 {
+    let cutoff = now_us - days * 86_400_000_000;
+    let datasets: Vec<i64> = match column_values(conn, "SELECT id FROM dataset ORDER BY id") {
+        Ok(ids) => ids,
+        Err(e) => {
+            warn!("rollup retention: {e}");
+            return 0;
+        }
+    };
+    let mut deleted = 0;
+    let mut batches = 0;
+    'datasets: for dataset_id in datasets {
+        loop {
+            if batches >= max_batches {
+                break 'datasets;
+            }
+            let n = match conn.execute(
+                "DELETE FROM sample_rollup
+                 WHERE rowid IN (
+                   SELECT rowid FROM sample_rollup
+                   WHERE dataset_id = ?1 AND window_start_ts < ?2
+                   LIMIT ?3
+                 )",
+                rusqlite::params![dataset_id, cutoff, batch_rows],
+            ) {
+                Ok(n) => n as i64,
+                Err(e) => {
+                    warn!("rollup retention: {e}");
+                    break 'datasets;
+                }
+            };
+            if n > 0 {
+                batches += 1;
+                deleted += n;
+            }
+            if n < batch_rows {
+                continue 'datasets;
+            }
+        }
+    }
+    deleted
+}
+
+/// Delete up to `max_batches` batches of event markers older than `days`,
+/// returning the count. Walks one `kind` at a time so each DELETE is a range on
+/// `ix_event_marker_kind_ts`. The newest `server_*`/`collection_*` marker of
+/// each PLC stays whatever its age.
+pub fn sweep_events(
+    conn: &Connection,
+    days: i64,
+    batch_rows: i64,
+    now_us: i64,
+    max_batches: u32,
+) -> i64 {
+    let cutoff = now_us - days * 86_400_000_000;
+    // Skip-scan over the distinct kinds: DISTINCT would read the whole index.
+    let kinds = match column_values::<String>(
+        conn,
+        "WITH RECURSIVE k(kind) AS (
+           SELECT MIN(kind) FROM event_marker
+           UNION ALL
+           SELECT (SELECT MIN(kind) FROM event_marker WHERE kind > k.kind)
+           FROM k WHERE kind IS NOT NULL
+         )
+         SELECT kind FROM k WHERE kind IS NOT NULL",
+    ) {
+        Ok(k) => k,
+        Err(e) => {
+            warn!("event retention: {e}");
+            return 0;
+        }
+    };
+    let mut deleted = 0;
+    let mut batches = 0;
+    'kinds: for kind in kinds {
+        let lifecycle = kind.starts_with("server_") || kind.starts_with("collection_");
+        loop {
+            if batches >= max_batches {
+                break 'kinds;
+            }
+            let n = match conn.execute(
+                "DELETE FROM event_marker
+                 WHERE rowid IN (
+                   SELECT em.rowid FROM event_marker em
+                   WHERE em.kind = ?1 AND em.ts < ?2
+                     AND (?4 = 0 OR EXISTS (
+                       SELECT 1 FROM event_marker n
+                       WHERE n.kind = em.kind AND n.plc_id = em.plc_id
+                         AND (n.ts > em.ts OR (n.ts = em.ts AND n.id > em.id))))
+                   LIMIT ?3
+                 )",
+                rusqlite::params![kind, cutoff, batch_rows, i64::from(lifecycle)],
+            ) {
+                Ok(n) => n as i64,
+                Err(e) => {
+                    warn!("event retention: {e}");
+                    break 'kinds;
+                }
+            };
+            if n > 0 {
+                batches += 1;
+                deleted += n;
+            }
+            if n < batch_rows {
+                continue 'kinds;
+            }
+        }
+    }
+    deleted
+}
+
+fn column_values<T: rusqlite::types::FromSql>(
+    conn: &Connection,
+    sql: &str,
+) -> rusqlite::Result<Vec<T>> {
+    conn.prepare(sql)?.query_map([], |r| r.get(0))?.collect()
+}
+
 /// Delete up to `max_batches` batches of expired cycles, returning the count.
 ///
 /// Stops early when a batch comes back empty. The bound lets the caller pause
@@ -280,6 +444,8 @@ pub struct PassTotals {
     /// Days written to `poll_cycle_daily`.
     pub days: i64,
     pub samples: i64,
+    pub rollups: i64,
+    pub events: i64,
     pub cycles: i64,
     pub spans: i64,
 }
@@ -296,9 +462,11 @@ pub fn retention_worker(conn: &Connection, running: &AtomicBool) {
         let started = Instant::now();
         let t = run_pass(conn, running, crate::types::now_us(), BATCH_PAUSE);
         info!(
-            "history retention: summarised {} day(s), deleted {} samples, {} poll_cycle rows and {} orphan read_span rows in {:.1} s; next pass in 24 h",
+            "history retention: summarised {} day(s), deleted {} samples, {} rollups, {} event markers, {} poll_cycle rows and {} orphan read_span rows in {:.1} s; next pass in 24 h",
             t.days,
             t.samples,
+            t.rollups,
+            t.events,
             t.cycles,
             t.spans,
             started.elapsed().as_secs_f64()
@@ -342,6 +510,15 @@ pub fn run_pass(
     );
     if let Some(p) = load_sample_policy(conn) {
         t.samples = batches(&mut || sweep_samples(conn, p, now_us, 1));
+    }
+    if let Some(p) = load_summary_policy(conn) {
+        if let Some(days) = p.rollup_days {
+            t.rollups = batches(&mut || sweep_rollups(conn, days, p.batch_rows, now_us, 1));
+        }
+        // Before cycles: a marker that still points at a cycle keeps it.
+        if let Some(days) = p.event_days {
+            t.events = batches(&mut || sweep_events(conn, days, p.batch_rows, now_us, 1));
+        }
     }
     if let Some(p) = cycles {
         t.cycles = batches(&mut || sweep(conn, p, now_us, 1));
@@ -747,6 +924,8 @@ mod tests {
                 // enabled set, so its cycle-less days get no summary.
                 days: 1,
                 samples: 250,
+                rollups: 0,
+                events: 0,
                 cycles: 250,
                 spans: 0
             }
@@ -768,6 +947,132 @@ mod tests {
             PassTotals::default()
         );
         assert_eq!(sample_ts(&conn).len(), 1);
+    }
+
+    fn count(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn add_rollup(conn: &Connection, start_ts: i64) {
+        conn.execute(
+            "INSERT INTO sample_rollup (dataset_id, tag_id, plc_id, poll_group_id,
+                                        window_start_ts, window_end_ts, sample_count)
+             VALUES (1, 1, 1, 1, ?1, ?1 + 1000, 5)",
+            [start_ts],
+        )
+        .unwrap();
+    }
+
+    fn add_event(conn: &Connection, ts: i64, kind: &str, cycle_id: Option<i64>) {
+        conn.execute(
+            "INSERT INTO event_marker (dataset_id, plc_id, cycle_id, ts, kind)
+             VALUES (1, 1, ?3, ?1, ?2)",
+            rusqlite::params![ts, kind, cycle_id],
+        )
+        .unwrap();
+    }
+
+    fn pass(conn: &Connection, now: i64) -> PassTotals {
+        run_pass(conn, &AtomicBool::new(true), now, Duration::ZERO)
+    }
+
+    fn assert_fk_clean(conn: &Connection) {
+        let violations: i64 = conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |_| Ok(()))
+            .unwrap()
+            .count() as i64;
+        assert_eq!(violations, 0, "foreign_key_check must stay clean");
+    }
+
+    #[test]
+    fn rollups_and_events_default_to_a_year() {
+        let conn = fixture();
+        let p = load_summary_policy(&conn).unwrap();
+        assert_eq!((p.rollup_days, p.event_days), (Some(365), Some(365)));
+    }
+
+    #[test]
+    fn rollups_expire_on_their_own_horizon_not_the_sample_one() {
+        let conn = fixture();
+        with_tag(&conn);
+        conn.execute_batch("UPDATE history_cleanup_policy SET cutoff_days = 30")
+            .unwrap();
+        let now = 1000 * DAY;
+        add_rollup(&conn, now - 400 * DAY); // past the rollup horizon
+        add_rollup(&conn, now - 100 * DAY); // past samples, inside rollups
+        add_rollup(&conn, now - DAY);
+        let t = pass(&conn, now);
+        assert_eq!(t.rollups, 1);
+        assert_eq!(count(&conn, "sample_rollup"), 2);
+        assert_fk_clean(&conn);
+        assert_eq!(pass(&conn, now), PassTotals::default(), "second pass");
+    }
+
+    #[test]
+    fn events_expire_but_the_newest_lifecycle_marker_stays() {
+        let conn = fixture();
+        with_tag(&conn);
+        let now = 1000 * DAY;
+        let old = now - 500 * DAY;
+        add_event(&conn, old, "note", None);
+        add_event(&conn, old, "state_duration", None);
+        add_event(&conn, now - DAY, "state_duration", None);
+        add_event(&conn, old, "server_start", None);
+        add_event(&conn, old + 1, "server_start", None); // newest of its kind
+        add_event(&conn, old, "collection_stop", None);
+        let t = pass(&conn, now);
+        assert_eq!(t.events, 3, "note, old state_duration, older server_start");
+        let kinds: Vec<(String, i64)> = conn
+            .prepare("SELECT kind, ts FROM event_marker ORDER BY kind, ts")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("collection_stop".to_string(), old),
+                ("server_start".to_string(), old + 1),
+                ("state_duration".to_string(), now - DAY),
+            ]
+        );
+        assert_fk_clean(&conn);
+        assert_eq!(pass(&conn, now), PassTotals::default(), "second pass");
+    }
+
+    #[test]
+    fn expired_events_release_the_cycles_they_pointed_at() {
+        let conn = fixture();
+        with_tag(&conn);
+        let now = 1000 * DAY;
+        add_cycle(&conn, 1, now - 500 * DAY, true);
+        add_event(&conn, now - 500 * DAY, "missing_increment", Some(1));
+        let t = pass(&conn, now);
+        assert_eq!((t.events, t.cycles), (1, 1));
+        assert_fk_clean(&conn);
+    }
+
+    #[test]
+    fn zero_days_keeps_rollups_and_events_forever() {
+        let conn = fixture();
+        with_tag(&conn);
+        conn.execute_batch(
+            "UPDATE history_cleanup_policy SET rollup_cutoff_days = NULL, event_cutoff_days = NULL",
+        )
+        .unwrap();
+        let now = 1000 * DAY;
+        add_rollup(&conn, 0);
+        add_event(&conn, 0, "note", None);
+        let t = pass(&conn, now);
+        assert_eq!((t.rollups, t.events), (0, 0));
+        assert_eq!(
+            (count(&conn, "sample_rollup"), count(&conn, "event_marker")),
+            (1, 1)
+        );
     }
 
     #[test]

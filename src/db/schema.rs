@@ -10,6 +10,9 @@ const MIGRATION_0002: &str = include_str!("../../migrations/0002_poll_cycle_rete
 /// Daily poll_cycle summaries and dataset start/stop times.
 const MIGRATION_0003: &str = include_str!("../../migrations/0003_lifecycle_and_cycle_daily.sql");
 
+/// Retention horizons for sample_rollup and event_marker.
+const MIGRATION_0004: &str = include_str!("../../migrations/0004_rollup_event_retention.sql");
+
 /// Embedded migrations, ordered. The first field is the schema version the
 /// migration brings the database *to*; each file ends by writing that value
 /// into `schema_meta.schema_version`.
@@ -21,10 +24,11 @@ const EMBEDDED: &[(i64, &str, &str)] = &[
     (1, "0001_initial", MIGRATION_0001),
     (2, "0002_poll_cycle_retention", MIGRATION_0002),
     (3, "0003_lifecycle_and_cycle_daily", MIGRATION_0003),
+    (4, "0004_rollup_event_retention", MIGRATION_0004),
 ];
 
 /// Schema version this binary expects after all embedded migrations run.
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 /// Open or create the database, run pending migrations.
 pub fn open(path: &str) -> Result<Connection> {
@@ -123,10 +127,31 @@ pub fn open_memory() -> Result<Connection> {
     Ok(conn)
 }
 
-/// The current global retention policy, as read back from the database:
-/// `(sample_cutoff_days, cycle_cutoff_days, failed_cycle_cutoff_days,
-/// keep_failed_cycles, delete_batch_rows, enabled)`.
-pub type HistoryPolicy = (Option<i64>, Option<i64>, Option<i64>, bool, i64, bool);
+/// The global retention policy as stored. `None` is "keep forever".
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HistoryPolicy {
+    pub sample_days: Option<i64>,
+    pub cycle_days: Option<i64>,
+    pub failed_cycle_days: Option<i64>,
+    pub keep_failed: bool,
+    pub batch_rows: i64,
+    pub enabled: bool,
+    pub rollup_days: Option<i64>,
+    pub event_days: Option<i64>,
+}
+
+/// A change to the global policy; fields left `None` stay as they are. A day
+/// count of 0 stores NULL ("keep forever").
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PolicyUpdate {
+    pub cycle_days: Option<i64>,
+    pub sample_days: Option<i64>,
+    pub failed_cycle_days: Option<i64>,
+    pub keep_failed: Option<bool>,
+    pub batch_rows: Option<i64>,
+    pub rollup_days: Option<i64>,
+    pub event_days: Option<i64>,
+}
 
 /// Apply a history-retention policy change (if any) against the global row and
 /// read the resulting policy back.
@@ -134,81 +159,56 @@ pub type HistoryPolicy = (Option<i64>, Option<i64>, Option<i64>, bool, i64, bool
 /// The single source of truth for the write+clamp rules, shared by the local
 /// CLI handler (`handlers::history::handle_history_policy`) and the unified
 /// `Op::HistoryPolicy` execution arm so the two never drift apart.
-///
-/// Returns [`HistoryPolicy`].
-pub fn apply_history_policy(
-    conn: &Connection,
-    cycle_days: Option<i64>,
-    sample_days: Option<i64>,
-    failed_cycle_days: Option<i64>,
-    keep_failed: Option<bool>,
-    batch_rows: Option<i64>,
-) -> Result<HistoryPolicy> {
+pub fn apply_history_policy(conn: &Connection, u: PolicyUpdate) -> Result<HistoryPolicy> {
     // The global row (poll_group_id IS NULL) is the one the collector's sweep
     // reads; per-group rows are not consulted for cycle retention.
-    if cycle_days.is_some()
-        || sample_days.is_some()
-        || failed_cycle_days.is_some()
-        || keep_failed.is_some()
-        || batch_rows.is_some()
-    {
-        if let Some(d) = cycle_days {
-            // 0 means "keep everything", stored as NULL so the sweep's own
-            // "unset" and the operator's "off" are the same state.
-            let v = if d > 0 { Some(d) } else { None };
-            conn.execute(
-                "UPDATE history_cleanup_policy SET cycle_cutoff_days = ?1
-                 WHERE poll_group_id IS NULL",
-                rusqlite::params![v],
-            )?;
-        }
-        if let Some(d) = sample_days {
-            let v = if d > 0 { Some(d) } else { None };
-            conn.execute(
-                "UPDATE history_cleanup_policy SET cutoff_days = ?1
-                 WHERE poll_group_id IS NULL",
-                rusqlite::params![v],
-            )?;
-        }
-        if let Some(d) = failed_cycle_days {
-            // 0 means "keep failed cycles forever" when keep_failed is true.
-            let v = if d > 0 { Some(d) } else { None };
-            conn.execute(
-                "UPDATE history_cleanup_policy SET failed_cycle_cutoff_days = ?1
-                 WHERE poll_group_id IS NULL",
-                rusqlite::params![v],
-            )?;
-        }
-        if let Some(k) = keep_failed {
-            conn.execute(
-                "UPDATE history_cleanup_policy SET keep_failed_cycles = ?1
-                 WHERE poll_group_id IS NULL",
-                rusqlite::params![i64::from(k)],
-            )?;
-        }
-        if let Some(b) = batch_rows {
-            conn.execute(
-                "UPDATE history_cleanup_policy SET delete_batch_rows = ?1
-                 WHERE poll_group_id IS NULL",
-                rusqlite::params![b.clamp(100, 100_000)],
-            )?;
-        }
+    let days = |d: i64| if d > 0 { Some(d) } else { None };
+    let set = |column: &str, v: Option<i64>| {
+        conn.execute(
+            &format!("UPDATE history_cleanup_policy SET {column} = ?1 WHERE poll_group_id IS NULL"),
+            rusqlite::params![v],
+        )
+    };
+    if let Some(d) = u.cycle_days {
+        set("cycle_cutoff_days", days(d))?;
+    }
+    if let Some(d) = u.sample_days {
+        set("cutoff_days", days(d))?;
+    }
+    if let Some(d) = u.failed_cycle_days {
+        // 0 means "keep failed cycles forever" when keep_failed is true.
+        set("failed_cycle_cutoff_days", days(d))?;
+    }
+    if let Some(k) = u.keep_failed {
+        set("keep_failed_cycles", Some(i64::from(k)))?;
+    }
+    if let Some(b) = u.batch_rows {
+        set("delete_batch_rows", Some(b.clamp(100, 100_000)))?;
+    }
+    if let Some(d) = u.rollup_days {
+        set("rollup_cutoff_days", days(d))?;
+    }
+    if let Some(d) = u.event_days {
+        set("event_cutoff_days", days(d))?;
     }
 
     let row = conn.query_row(
         "SELECT cutoff_days, cycle_cutoff_days, failed_cycle_cutoff_days,
-                keep_failed_cycles, delete_batch_rows, enabled
+                keep_failed_cycles, delete_batch_rows, enabled,
+                rollup_cutoff_days, event_cutoff_days
          FROM history_cleanup_policy WHERE poll_group_id IS NULL",
         [],
         |r| {
-            Ok((
-                r.get::<_, Option<i64>>(0)?,
-                r.get::<_, Option<i64>>(1)?,
-                r.get::<_, Option<i64>>(2)?,
-                r.get::<_, i64>(3)? != 0,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)? != 0,
-            ))
+            Ok(HistoryPolicy {
+                sample_days: r.get(0)?,
+                cycle_days: r.get(1)?,
+                failed_cycle_days: r.get(2)?,
+                keep_failed: r.get::<_, i64>(3)? != 0,
+                batch_rows: r.get(4)?,
+                enabled: r.get::<_, i64>(5)? != 0,
+                rollup_days: r.get(6)?,
+                event_days: r.get(7)?,
+            })
         },
     );
     row.map_err(|_| anyhow::anyhow!("no global retention policy row; database predates schema 2"))
@@ -287,6 +287,8 @@ mod tests {
         // Rewind to v2 by hand: drop what 0003 adds, keep the rest.
         conn.execute_batch(
             "DROP TABLE poll_cycle_daily;
+             ALTER TABLE history_cleanup_policy DROP COLUMN rollup_cutoff_days;
+             ALTER TABLE history_cleanup_policy DROP COLUMN event_cutoff_days;
              UPDATE schema_meta SET value = '2' WHERE key = 'schema_version';
              INSERT INTO plc (id, name, host) VALUES (1, 'p', 'h');
              INSERT INTO poll_group (id, name, period_ms) VALUES (1, 'g', 100);

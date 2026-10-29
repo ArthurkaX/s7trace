@@ -137,24 +137,31 @@ pub(crate) fn handle_history_policy(
     failed_cycle_days: Option<i64>,
     keep_failed: Option<bool>,
     batch_rows: Option<i64>,
+    rollup_days: Option<i64>,
+    event_days: Option<i64>,
 ) -> Result<ExitCode> {
-    let (cutoff, cycle_cutoff, failed_cycle_cutoff, keep_failed, batch, enabled) =
-        db::schema::apply_history_policy(
-            conn,
+    let p = db::schema::apply_history_policy(
+        conn,
+        db::schema::PolicyUpdate {
             cycle_days,
             sample_days,
             failed_cycle_days,
             keep_failed,
             batch_rows,
-        )
-        .map_err(|e| fail(ErrorCode::InvalidArgument, e.to_string()))?;
+            rollup_days,
+            event_days,
+        },
+    )
+    .map_err(|e| fail(ErrorCode::InvalidArgument, e.to_string()))?;
     let result = serde_json::json!({
-        "enabled": enabled,
-        "sample_days": cutoff,
-        "cycle_days": cycle_cutoff,
-        "failed_cycle_days": failed_cycle_cutoff,
-        "keep_failed": keep_failed,
-        "batch_rows": batch,
+        "enabled": p.enabled,
+        "sample_days": p.sample_days,
+        "cycle_days": p.cycle_days,
+        "failed_cycle_days": p.failed_cycle_days,
+        "keep_failed": p.keep_failed,
+        "batch_rows": p.batch_rows,
+        "rollup_days": p.rollup_days,
+        "event_days": p.event_days,
     });
     output::emit(cli, result, None, || {
         let fmt = |d: Option<i64>| match d {
@@ -162,12 +169,14 @@ pub(crate) fn handle_history_policy(
             None => "keep forever".into(),
         };
         println!("retention policy (global):");
-        println!("  enabled           = {enabled}");
-        println!("  sample history    = {}", fmt(cutoff));
-        println!("  poll_cycle history= {}", fmt(cycle_cutoff));
-        println!("  failed cycles    = {}", fmt(failed_cycle_cutoff));
-        println!("  use failed cutoff= {keep_failed}");
-        println!("  delete batch rows = {batch}");
+        println!("  enabled           = {}", p.enabled);
+        println!("  sample history    = {}", fmt(p.sample_days));
+        println!("  poll_cycle history= {}", fmt(p.cycle_days));
+        println!("  failed cycles    = {}", fmt(p.failed_cycle_days));
+        println!("  use failed cutoff= {}", p.keep_failed);
+        println!("  rollup history    = {}", fmt(p.rollup_days));
+        println!("  event history     = {}", fmt(p.event_days));
+        println!("  delete batch rows = {}", p.batch_rows);
     });
     Ok(ExitCode::Ok)
 }

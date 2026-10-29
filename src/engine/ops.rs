@@ -170,6 +170,8 @@ pub enum Op {
         failed_cycle_days: Option<i64>,
         keep_failed: Option<bool>,
         batch_rows: Option<i64>,
+        rollup_days: Option<i64>,
+        event_days: Option<i64>,
     },
     HistoryDeleteDataset {
         dataset: String,
@@ -1282,35 +1284,47 @@ pub fn execute(ctx: &ExecCtx, op: Op) -> anyhow::Result<OpOutput> {
             failed_cycle_days,
             keep_failed,
             batch_rows,
+            rollup_days,
+            event_days,
         } => {
-            let (cutoff, cycle_cutoff, failed_cycle_cutoff, keep_failed, batch, enabled) =
-                db::schema::apply_history_policy(
-                    conn,
+            let p = db::schema::apply_history_policy(
+                conn,
+                db::schema::PolicyUpdate {
                     cycle_days,
                     sample_days,
                     failed_cycle_days,
                     keep_failed,
                     batch_rows,
-                )?;
+                    rollup_days,
+                    event_days,
+                },
+            )?;
             let fmt = |d: Option<i64>| match d {
                 Some(d) => format!("{d} days"),
                 None => "keep forever".into(),
             };
             let summary = format!(
-                "enabled={enabled} sample_history={} cycle_history={} failed_cycle_history={} use_failed_cutoff={keep_failed} delete_batch_rows={batch}",
-                fmt(cutoff),
-                fmt(cycle_cutoff),
-                fmt(failed_cycle_cutoff)
+                "enabled={} sample_history={} cycle_history={} failed_cycle_history={} rollup_history={} event_history={} use_failed_cutoff={} delete_batch_rows={}",
+                p.enabled,
+                fmt(p.sample_days),
+                fmt(p.cycle_days),
+                fmt(p.failed_cycle_days),
+                fmt(p.rollup_days),
+                fmt(p.event_days),
+                p.keep_failed,
+                p.batch_rows
             );
             Ok(OpOutput::ok_data(
                 summary,
                 serde_json::json!({
-                    "cycle_cutoff_days": cycle_cutoff,
-                    "failed_cycle_cutoff_days": failed_cycle_cutoff,
-                    "cutoff_days": cutoff,
-                    "keep_failed_cycles": keep_failed,
-                    "delete_batch_rows": batch,
-                    "enabled": enabled,
+                    "cycle_cutoff_days": p.cycle_days,
+                    "failed_cycle_cutoff_days": p.failed_cycle_days,
+                    "cutoff_days": p.sample_days,
+                    "rollup_cutoff_days": p.rollup_days,
+                    "event_cutoff_days": p.event_days,
+                    "keep_failed_cycles": p.keep_failed,
+                    "delete_batch_rows": p.batch_rows,
+                    "enabled": p.enabled,
                 }),
             ))
         }
@@ -1752,6 +1766,8 @@ mod tests {
                 failed_cycle_days: Some(0),
                 keep_failed: Some(false),
                 batch_rows: Some(999_999_999),
+                rollup_days: None,
+                event_days: None,
             },
         )
         .unwrap();
@@ -1786,10 +1802,14 @@ mod tests {
                 failed_cycle_days: None,
                 keep_failed: None,
                 batch_rows: None,
+                rollup_days: Some(730),
+                event_days: Some(0),
             },
         )
         .unwrap();
         assert!(out.ok);
         assert_eq!(out.data["cycle_cutoff_days"], 21);
+        assert_eq!(out.data["rollup_cutoff_days"], 730);
+        assert_eq!(out.data["event_cutoff_days"], serde_json::Value::Null);
     }
 }

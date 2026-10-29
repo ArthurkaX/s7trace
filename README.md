@@ -333,6 +333,19 @@ s7trace -r 127.0.0.1 sql "SELECT date(day_ts / 1000000, 'unixepoch') AS day, plc
   cycles, failed, round(max_gap_ms / 60000.0, 1) AS max_gap_min FROM poll_cycle_daily ORDER BY day_ts"
 ```
 
+`sample_rollup` and `event_marker` (which also holds the `state_duration`
+intervals) are pruned in the same pass, each on its own window. Both default to
+365 days, and 0 keeps one forever:
+
+```sh
+s7trace -r s7trace-site.example history-policy --rollup-days 730 --event-days 365
+```
+
+Rollups are the compact long-term form of samples, so give them a longer window
+than `--sample-days`; neither depends on the other. The newest `server_*` and
+`collection_*` marker of each PLC is never deleted, because startup reads it to
+tell how the previous run ended.
+
 Deleted rows leave free space inside the file that new samples reuse. When at
 least a quarter of the file is free (and at least 64 MB), the server runs
 `VACUUM` at startup, before collection and the CLI transport start, and the

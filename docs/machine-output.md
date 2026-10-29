@@ -107,7 +107,7 @@ validation with `tag-revalidate`, not with another `tag-add` (which would be a
 | `command-wait`, `command-result` | The finished command's result. |
 | `command-cancel` | `{"cancelled": true}` |
 | `history-clean`, `history-delete-dataset` | `{"state": "pending"}`, with `command_id` to follow. |
-| `history-policy` (local) | `{"enabled", "sample_days", "cycle_days", "failed_cycle_days", "keep_failed", "batch_rows"}` |
+| `history-policy` (local) | `{"enabled", "sample_days", "cycle_days", "failed_cycle_days", "keep_failed", "batch_rows", "rollup_days", "event_days"}` (`null`: kept forever) |
 | `history-vacuum` | `{"vacuumed": true}` |
 | `event add`, `note` | `{"id", "plc_id", "kind", "ts"}` |
 | `tag-import` | `{"imported", "failed": [{"name", "reason"}], "set", "validated": [...]}` |

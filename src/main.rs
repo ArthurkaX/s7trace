@@ -652,6 +652,8 @@ fn dispatch(cli: &Cli, conn: &Connection) -> Result<ExitCode> {
             failed_cycle_days,
             keep_failed,
             batch_rows,
+            rollup_days,
+            event_days,
         } => {
             // Remote goes through the queue like every other mutating command —
             // that is the whole point, a remote operator must be able to cap the
@@ -667,6 +669,8 @@ fn dispatch(cli: &Cli, conn: &Connection) -> Result<ExitCode> {
                         failed_cycle_days: *failed_cycle_days,
                         keep_failed: *keep_failed,
                         batch_rows: *batch_rows,
+                        rollup_days: *rollup_days,
+                        event_days: *event_days,
                     },
                 )
             } else {
@@ -678,6 +682,8 @@ fn dispatch(cli: &Cli, conn: &Connection) -> Result<ExitCode> {
                     *failed_cycle_days,
                     *keep_failed,
                     *batch_rows,
+                    *rollup_days,
+                    *event_days,
                 )
             }
         }

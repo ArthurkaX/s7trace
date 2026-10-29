@@ -576,6 +576,15 @@ pub enum Command {
         /// Rows deleted per statement by the collector's retention sweep.
         #[arg(long = "batch-rows")]
         batch_rows: Option<i64>,
+
+        /// Days of sample_rollup history to keep (default 365); 0 keeps it forever.
+        #[arg(long = "rollup-days")]
+        rollup_days: Option<i64>,
+
+        /// Days of event_marker history to keep, state_duration events included
+        /// (default 365); 0 keeps it forever.
+        #[arg(long = "event-days")]
+        event_days: Option<i64>,
     },
 
     /// Delete a stopped dataset.

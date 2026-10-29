@@ -358,12 +358,7 @@ fn serve(mut stream: TcpStream, conn: u64, shared: &Shared) -> io::Result<()> {
                 let s7 = &body[3..];
                 let (kind, response) = handle_s7(s7, shared, &mut pdu);
                 log(shared, conn, kind.clone(), s7.len(), response.len(), pdu);
-                if matches!(kind, PduKind::ReadVar { .. })
-                    && shared
-                        .drop_reads
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                        .is_ok()
-                {
+                if matches!(kind, PduKind::ReadVar { .. }) && take_one(&shared.drop_reads) {
                     shared.dropped_reads.fetch_add(1, Ordering::SeqCst);
                     let _ = stream.shutdown(Shutdown::Both);
                     return Ok(());
@@ -385,6 +380,19 @@ fn serve(mut stream: TcpStream, conn: u64, shared: &Shared) -> io::Result<()> {
             }
         }
     }
+}
+
+/// Takes one from `counter` if it is above zero. `fetch_update` was renamed
+/// `try_update`, and the old name is deprecated on current toolchains.
+fn take_one(counter: &AtomicUsize) -> bool {
+    let mut n = counter.load(Ordering::SeqCst);
+    while n > 0 {
+        match counter.compare_exchange_weak(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(current) => n = current,
+        }
+    }
+    false
 }
 
 fn log(

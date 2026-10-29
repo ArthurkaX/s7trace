@@ -7,6 +7,18 @@
 
 use crate::types::DataType;
 
+/// A float as JSON: a number when it has one, otherwise the name
+/// `sample-export` uses: `"NaN"`, `"Infinity"` or `"-Infinity"`. serde would
+/// write all three as `null`, which no reader can tell from a missing value.
+pub fn f64_json(f: f64) -> serde_json::Value {
+    match serde_json::Number::from_f64(f) {
+        Some(n) => serde_json::Value::Number(n),
+        None if f.is_nan() => "NaN".into(),
+        None if f > 0.0 => "Infinity".into(),
+        None => "-Infinity".into(),
+    }
+}
+
 /// Decode raw bytes into a typed value.
 ///
 /// `bit_offset` is used for `DataType::Bool` to extract a single bit.
@@ -87,6 +99,14 @@ mod tests {
         let (vi, vf) = decode_value(&[0xFF, 0xCE], DataType::I16, None);
         assert_eq!(vi, Some(-50));
         assert!(vf.is_none());
+    }
+
+    #[test]
+    fn non_finite_floats_are_named_in_json() {
+        assert_eq!(f64_json(1.5), serde_json::json!(1.5));
+        assert_eq!(f64_json(f64::INFINITY), serde_json::json!("Infinity"));
+        assert_eq!(f64_json(f64::NEG_INFINITY), serde_json::json!("-Infinity"));
+        assert_eq!(f64_json(f64::NAN), serde_json::json!("NaN"));
     }
 
     #[test]

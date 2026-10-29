@@ -163,7 +163,7 @@ pub(super) fn execute_plc_read(
                 "command_id": cmd_id,
                 "ok": true,
                 "value_i": vi,
-                "value_f": vf,
+                "value_f": vf.map(crate::codec::f64_json),
                 "ts_us": now_us(),
             });
 

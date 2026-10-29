@@ -895,6 +895,106 @@ fn edge_values_round_trip_through_recording_and_export() {
     server.stop();
 }
 
+/// `read` and `sql` printed an f32 NaN or infinity as `null`, which no reader
+/// can tell from a missing value; `sample-export` names them. The three must
+/// agree in every output format. SQLite stores NaN as NULL, so `sql` can show an
+/// infinity by name but a recorded NaN is a NULL there (documented).
+#[test]
+fn read_and_sql_name_non_finite_floats_like_sample_export() {
+    let dir = TempDir::new("sim-server-nonfinite");
+    let db = dir.path().join("s7trace.db");
+    let sim = Sim::start(SimConfig {
+        dbs: vec![(1, 64), (2, 128)],
+        ..SimConfig::default()
+    });
+    let tags = vec![
+        f32_tag("f32_inf", 0, f32::INFINITY),
+        f32_tag("f32_ninf", 4, f32::NEG_INFINITY),
+        f32_tag("f32_nan", 8, f32::NAN),
+    ];
+    write_values(&sim, &tags);
+    seed(&db, &sim.host(), &tags);
+    let server = Server::start(&db);
+    server.wait("a sample of every tag", || {
+        tags.iter()
+            .all(|t| count_samples(&db, t.name, 0) >= 1)
+            .then_some(())
+    });
+    let url = server.url();
+
+    for (addr, want) in [
+        ("DB2.DBD0", "Infinity"),
+        ("DB2.DBD4", "-Infinity"),
+        ("DB2.DBD8", "NaN"),
+    ] {
+        let out = s7trace_ok(
+            &db,
+            &[
+                "-r",
+                &url,
+                "--json",
+                "read",
+                "--plc",
+                "sim",
+                "--address",
+                addr,
+                "--type",
+                "f32",
+            ],
+        );
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(v["result"]["value_f"], want, "{addr}: {out}");
+        assert!(v["result"]["value_i"].is_null(), "{out}");
+    }
+
+    // The same words in every sql format, through the server and locally.
+    let query = "SELECT t.name, s.vf FROM sample s JOIN tag t ON t.id = s.tag_id \
+                 WHERE t.name IN ('f32_inf', 'f32_ninf') GROUP BY t.name ORDER BY t.name";
+    for remote in [true, false] {
+        let mut base = vec![];
+        if remote {
+            base.extend(["-r", url.as_str()]);
+        } else {
+            base.push("--local-db");
+        }
+        let run = |extra: &[&str]| {
+            let mut args = base.clone();
+            args.push("sql");
+            args.extend_from_slice(extra);
+            args.push(query);
+            s7trace_ok(&db, &args)
+        };
+        let ctx = format!("remote={remote}");
+        let text = run(&["--format", "text"]);
+        assert!(
+            text.contains("f32_inf\tInfinity") && text.contains("f32_ninf\t-Infinity"),
+            "{ctx}: {text}"
+        );
+        let json = run(&["--format", "json"]);
+        assert!(
+            json.contains("\"Infinity\"") && json.contains("\"-Infinity\""),
+            "{ctx}: {json}"
+        );
+        assert!(!json.contains("null"), "{ctx}: {json}");
+        let jsonl = run(&["--format", "jsonl"]);
+        assert!(
+            jsonl.contains("\"Infinity\"") && jsonl.contains("\"-Infinity\""),
+            "{ctx}: {jsonl}"
+        );
+        let mut args = base.clone();
+        args.extend(["--json", "sql", query]);
+        let envelope = s7trace_ok(&db, &args);
+        let v: serde_json::Value = serde_json::from_str(envelope.trim()).unwrap();
+        assert_eq!(
+            v["result"]["rows"],
+            serde_json::json!([["f32_inf", "Infinity"], ["f32_ninf", "-Infinity"]]),
+            "{ctx}: {envelope}"
+        );
+    }
+    server.stop();
+    sim.stop();
+}
+
 fn scalar(conn: &rusqlite::Connection, sql: &str) -> i64 {
     conn.query_row(sql, [], |r| r.get(0)).unwrap()
 }

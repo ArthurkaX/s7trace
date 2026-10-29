@@ -115,9 +115,7 @@ pub(crate) fn query_local(
                 Ok(v) => match v {
                     rusqlite::types::Value::Null => serde_json::Value::Null,
                     rusqlite::types::Value::Integer(n) => serde_json::Value::Number(n.into()),
-                    rusqlite::types::Value::Real(f) => serde_json::Number::from_f64(f)
-                        .map(serde_json::Value::Number)
-                        .unwrap_or(serde_json::Value::Null),
+                    rusqlite::types::Value::Real(f) => crate::codec::f64_json(f),
                     rusqlite::types::Value::Text(s) => serde_json::Value::String(s),
                     rusqlite::types::Value::Blob(b) => {
                         serde_json::Value::String(format!("{b:02x?}"))

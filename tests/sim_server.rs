@@ -894,3 +894,198 @@ fn edge_values_round_trip_through_recording_and_export() {
     assert_eq!(seen["f32_pi"], want("3.1415927410125732"));
     server.stop();
 }
+
+fn scalar(conn: &rusqlite::Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// Retention on data the server recorded: the first half of the history is
+/// aged by 30 days, a 7-day policy sweeps it, and what is left is intact,
+/// still joined to its cycles and spans, and still exportable.
+#[test]
+fn retention_sweeps_aged_recorded_history_and_keeps_the_rest_whole() {
+    use std::sync::atomic::AtomicBool;
+    const DAY_US: i64 = 86_400_000_000;
+    let dir = TempDir::new("sim-server-retention");
+    let db = dir.path().join("s7trace.db");
+    let sim = Sim::start(sim_config());
+    let tags = tags();
+    write_values(&sim, &tags);
+    seed(&db, &sim.host(), &tags);
+    let server = Server::start(&db);
+    let names: Vec<&str> = tags.iter().map(|t| t.name).collect();
+    server.wait("20 samples of every tag", || {
+        names
+            .iter()
+            .all(|n| count_samples(&db, n, 0) >= 20)
+            .then_some(())
+    });
+    server.stop();
+    sim.stop();
+
+    let conn = s7trace::db::schema::open(db.to_str().unwrap()).unwrap();
+    let total = scalar(&conn, "SELECT COUNT(*) FROM sample");
+    let mid = scalar(
+        &conn,
+        "SELECT ts FROM sample ORDER BY ts LIMIT 1 OFFSET (SELECT COUNT(*) / 2 FROM sample)",
+    );
+    conn.execute_batch(&format!(
+        "UPDATE sample SET ts = ts - 30 * {DAY_US} WHERE ts < {mid};
+         UPDATE poll_cycle SET started_ts = started_ts - 30 * {DAY_US},
+                               finished_ts = finished_ts - 30 * {DAY_US}
+             WHERE finished_ts < {mid};
+         UPDATE history_cleanup_policy SET cutoff_days = 7, cycle_cutoff_days = 7,
+             failed_cycle_cutoff_days = 7, keep_failed_cycles = 0
+             WHERE poll_group_id IS NULL;"
+    ))
+    .unwrap();
+    let now = now_us();
+    let old_samples = scalar(
+        &conn,
+        &format!(
+            "SELECT COUNT(*) FROM sample WHERE ts < {}",
+            now - 7 * DAY_US
+        ),
+    );
+    let old_cycles = scalar(
+        &conn,
+        &format!(
+            "SELECT COUNT(*) FROM poll_cycle WHERE finished_ts < {}",
+            now - 7 * DAY_US
+        ),
+    );
+    assert!(
+        old_samples > 0 && old_samples < total,
+        "{old_samples}/{total}"
+    );
+    assert!(old_cycles > 0);
+    let kept_before: Vec<(i64, i64)> = {
+        let mut stmt = conn
+            .prepare("SELECT tag_id, COUNT(*) FROM sample WHERE ts >= ?1 GROUP BY tag_id ORDER BY tag_id")
+            .unwrap();
+        stmt.query_map([now - 7 * DAY_US], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+
+    // The pass that was due while the aged data was two days old wrote its
+    // daily summaries (a day is summarised only while its cycles are intact).
+    let running = AtomicBool::new(true);
+    let then = s7trace::engine::retention::run_pass(
+        &conn,
+        &running,
+        now - 28 * DAY_US,
+        std::time::Duration::ZERO,
+    );
+    assert!(then.days >= 1, "{then:?}");
+    assert_eq!((then.samples, then.cycles), (0, 0));
+    let totals =
+        s7trace::engine::retention::run_pass(&conn, &running, now, std::time::Duration::ZERO);
+    assert_eq!(totals.samples, old_samples);
+    assert_eq!(totals.cycles, old_cycles);
+
+    assert_eq!(
+        scalar(&conn, "SELECT COUNT(*) FROM sample"),
+        total - old_samples
+    );
+    assert_eq!(
+        scalar(
+            &conn,
+            &format!(
+                "SELECT COUNT(*) FROM sample WHERE ts < {}",
+                now - 7 * DAY_US
+            )
+        ),
+        0
+    );
+    assert_eq!(
+        scalar(
+            &conn,
+            &format!(
+                "SELECT COUNT(*) FROM poll_cycle WHERE finished_ts < {}",
+                now - 7 * DAY_US
+            )
+        ),
+        0
+    );
+    // Per tag, the kept samples are exactly the young ones.
+    let kept_after: Vec<(i64, i64)> = {
+        let mut stmt = conn
+            .prepare("SELECT tag_id, COUNT(*) FROM sample GROUP BY tag_id ORDER BY tag_id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(kept_after, kept_before);
+    // What is left still joins to its cycle and its span, and nothing
+    // dangles; spans no sample refers to are gone.
+    assert_eq!(
+        scalar(
+            &conn,
+            "SELECT COUNT(*) FROM sample s
+             JOIN poll_cycle c ON c.id = s.cycle_id JOIN read_span r ON r.id = s.span_id"
+        ),
+        total - old_samples
+    );
+    let fk: i64 = conn
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .query_map([], |_| Ok(()))
+        .unwrap()
+        .count() as i64;
+    assert_eq!(fk, 0, "foreign key violations after the sweep");
+    assert_eq!(
+        scalar(
+            &conn,
+            "SELECT COUNT(*) FROM read_span r
+             WHERE NOT EXISTS (SELECT 1 FROM sample s WHERE s.span_id = r.id)"
+        ),
+        0
+    );
+    // The aged cycles live on as daily counts.
+    assert_eq!(
+        scalar(
+            &conn,
+            &format!(
+                "SELECT COALESCE(SUM(cycles), 0) FROM poll_cycle_daily WHERE day_ts < {}",
+                now - 7 * DAY_US
+            )
+        ),
+        old_cycles
+    );
+    // A second pass finds nothing more.
+    let again =
+        s7trace::engine::retention::run_pass(&conn, &running, now, std::time::Duration::ZERO);
+    assert_eq!((again.samples, again.cycles, again.spans), (0, 0, 0));
+    drop(conn);
+
+    // The export shows only what is kept, values intact.
+    let csv = s7trace_ok(
+        &db,
+        &[
+            "sample-export",
+            "--local-db",
+            "--tag",
+            "i16",
+            "--since",
+            "0",
+            "--until",
+            &(now_us() + 3_600_000_000).to_string(),
+            "--format",
+            "csv",
+        ],
+    );
+    let rows: Vec<Vec<&str>> = csv
+        .lines()
+        .skip(1)
+        .map(|l| l.split(',').collect())
+        .collect();
+    assert_eq!(rows.len() as i64, kept_after[3].1, "i16 is the 4th tag");
+    for f in rows {
+        assert!(f[0].parse::<i64>().unwrap() >= now - 7 * DAY_US);
+        assert_eq!(f[5], "-12345");
+    }
+}

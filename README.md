@@ -395,6 +395,49 @@ See [`docs/architecture.md`](docs/architecture.md) for implementation details.
 - [`migrations/0001_initial.sql`](migrations/0001_initial.sql) — initial SQLite
   schema embedded in the binary.
 
+## Development
+
+### Tests on Linux
+
+```sh
+cargo test
+```
+
+No PLC, no Snap7 and no download are needed. Besides the unit tests, `cargo
+test` runs s7trace against a simulated S7 PLC: `tests/support/s7sim.rs` is a
+small S7comm server that answers the COTP handshake, PDU negotiation and DB
+reads the way a CPU does, including item errors for a missing DB or an
+out-of-range span, and optionally the S7-300 truncation of multi-reads.
+
+- `tests/sim_client.rs` runs both PLC backends (turbos7, the default, and
+  rust7) against it: every data type, reads split to fit a 240-byte PDU,
+  truncated responses, item errors and reconnecting.
+- `tests/sim_server.rs` runs the `s7trace server` binary and the remote CLI
+  against it: recorded samples, value changes, a PLC that goes away and comes
+  back.
+
+The remote end-to-end script runs on Linux too. Plain, it expects the
+negative results of a PLC port where nothing listens; with
+`S7TRACE_E2E_SIM=1` it first starts the simulator and expects good reads:
+
+```sh
+cargo build
+bash scripts/e2e-remote.sh
+S7TRACE_E2E_SIM=1 bash scripts/e2e-remote.sh
+```
+
+The simulator also runs on its own, for manual work:
+
+```sh
+cargo run --example s7sim -- --port 10102 --pdu 240 --db 1:64 --db 2:128
+```
+
+### Windows scripts
+
+The PowerShell scripts in `scripts/` (`*.ps1`) are the Windows path: the Snap7
+scripts need a Snap7 Windows server in `snap7/`, and `smoke-rtt.ps1` a real
+PLC. They are not needed on Linux.
+
 ## Project status
 
 This began as my own field troubleshooting tool and is published for engineers
@@ -402,9 +445,10 @@ who find the same workflow useful. Interfaces and the database schema may still
 change. The default S7 backend uses the vendored pure-Rust `turbos7` client; a
 native Snap7 dependency is not required for the normal build.
 
-Some repository scripts can use a separately obtained local Snap7 server to
-simulate a PLC during development. The `snap7/` directory is ignored, Snap7 is
-not bundled or distributed with `s7trace`, and it is not required at runtime.
+The Windows PowerShell scripts can use a separately obtained local Snap7 server
+to simulate a PLC during development. The `snap7/` directory is ignored, Snap7
+is not bundled or distributed with `s7trace`, and it is not required at runtime
+or for the tests (see [Development](#development)).
 
 ## License
 

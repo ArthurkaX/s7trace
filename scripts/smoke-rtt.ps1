@@ -17,6 +17,10 @@
 #   4. Shows the tag table with validation results
 #   5. Starts the server, polls for 5 seconds, prints summary
 #   6. Stops the server
+#
+# Windows path: PowerShell on the Windows host, against a real PLC. On Linux,
+# `cargo test` and `S7TRACE_E2E_SIM=1 bash scripts/e2e-remote.sh` run
+# s7trace against a simulated PLC instead. See README, Development.
 
 $ErrorActionPreference = "Stop"
 

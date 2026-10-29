@@ -13,6 +13,12 @@
 #   1. fast group ran many more cycles than slow (>= 8x — period ratio is 30x)
 #   2. fast group median actual_ms is well under the slow sweep time
 #   3. both groups made progress (no starvation either way)
+#
+# Windows path: PowerShell with the Snap7 Windows server in snap7/ (not in
+# the repository). On Linux no Snap7 is needed: `cargo test` runs s7trace
+# against the simulator in tests/support/s7sim.rs, and
+# `S7TRACE_E2E_SIM=1 bash scripts/e2e-remote.sh` runs the remote e2e check
+# against it. See README, Development.
 
 param(
     [string]$Snap7Root = (Join-Path (Resolve-Path ".").Path "snap7"),

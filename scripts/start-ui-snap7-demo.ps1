@@ -1,3 +1,9 @@
+# Windows path: PowerShell with the Snap7 Windows server in snap7/ (not in
+# the repository). On Linux no Snap7 is needed: `cargo test` runs s7trace
+# against the simulator in tests/support/s7sim.rs, and
+# `S7TRACE_E2E_SIM=1 bash scripts/e2e-remote.sh` runs the remote e2e check
+# against it. See README, Development.
+
 param(
     [string]$Snap7Root = (Join-Path (Resolve-Path ".").Path "snap7"),
     [string]$Db = (Join-Path $env:TEMP "s7trace_snap7_ui_demo.db"),

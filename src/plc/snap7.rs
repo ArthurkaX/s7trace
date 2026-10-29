@@ -70,6 +70,15 @@ impl Snap7Client {
                 }
             }
             ConnectionClosed => Disconnected(format!("{}: {err}", context)),
+            // A socket error (refused, EOF, reset, read timeout) means the
+            // link is gone: the poller must see a link failure and reconnect.
+            Io(_) => {
+                if context.contains("connect") {
+                    PlcUnavailable(format!("{}: {err}", context))
+                } else {
+                    Disconnected(format!("{}: {err}", context))
+                }
+            }
             IsoConnectionFailed => ProtocolError(format!("{}: {err}", context)),
             IsoFragmentedPacket | IsoInvalidHeader | IsoInvalidTelegram => {
                 ProtocolError(format!("{}: {err}", context))
@@ -144,9 +153,13 @@ impl PlcClient for Snap7Client {
     }
 
     fn pdu_len(&mut self) -> Result<usize, PlcError> {
-        // rust7 doesn't expose PDU length after negotiation.
-        // Reasonable default for S7-1200/1500: 240 bytes.
-        Ok(240)
+        // rust7 stores the PDU length the CPU negotiated on connect. Before
+        // that, report the S7-300 default.
+        if self.connected {
+            Ok(self.inner.pdu_length as usize)
+        } else {
+            Ok(240)
+        }
     }
 
     fn read_db(&mut self, db: u16, start: usize, len: usize) -> Result<Vec<u8>, PlcError> {
@@ -167,7 +180,10 @@ impl PlcClient for Snap7Client {
                     S7Error::ConnectionClosed
                         | S7Error::TcpConnectionFailed
                         | S7Error::NotConnected
+                        | S7Error::Io(_)
                 ) {
+                    // Drop the stale socket too, so a later connect() starts clean.
+                    self.inner.disconnect();
                     self.connected = false;
                 }
                 Err(plc_err)

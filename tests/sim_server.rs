@@ -566,6 +566,61 @@ fn short_answers_record_nothing_and_mark_the_tags_bad() {
     server.stop();
 }
 
+/// The same through the legacy rust7 backend: an answer with an intact item
+/// header and no data used to read as zeros and be recorded as good values.
+/// Now the tags are marked bad as protocol errors, and the connection, still in
+/// step, serves the whole answers that follow.
+#[test]
+fn rust7_header_only_answers_mark_the_tags_bad_and_the_stream_stays_in_step() {
+    let dir = TempDir::new("sim-server-short-rust7");
+    let db = dir.path().join("s7trace.db");
+    let sim = Sim::start(sim_config());
+    let tags = tags();
+    write_values(&sim, &tags);
+    sim.truncate_answers(Some(4));
+    seed(&db, &sim.host(), &tags);
+    let server = Server::start_with_env(&db, &[("S7TRACE_PLC_BACKEND", "rust7")]);
+
+    server.wait("every tag marked bad as a protocol error", || {
+        bad_states(&db)
+            .iter()
+            .all(|b| *b == (1, Some("protocol_error".to_string())))
+            .then_some(())
+    });
+    let samples: i64 = open_db(&db)
+        .query_row("SELECT COUNT(*) FROM sample", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(samples, 0, "a header-only answer was recorded as a value");
+    let connections = sim.connection_count();
+    assert!(sim.unknown_requests().is_empty());
+
+    // Whole answers again: a one-off read gets the real value on the same
+    // connection, without a reconnect.
+    sim.truncate_answers(None);
+    let url = server.url();
+    let out = s7trace_ok(
+        &db,
+        &[
+            "-r",
+            &url,
+            "--json",
+            "read",
+            "--plc",
+            "sim",
+            "--address",
+            "DB1.DBW0",
+            "--type",
+            "i16",
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    let held = i16::from_be_bytes(sim.read(1, 0, 2).try_into().unwrap());
+    assert_eq!(v["result"]["value_i"], held, "{out}");
+    assert_eq!(sim.connection_count(), connections, "reconnected");
+    server.stop();
+    sim.stop();
+}
+
 fn count_samples(db: &Path, tag: &str, since_us: i64) -> i64 {
     open_db(db)
         .query_row(

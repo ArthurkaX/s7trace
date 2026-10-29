@@ -766,8 +766,6 @@ dependencies = [
 [[package]]
 name = "rust7"
 version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7600028cfdb222fb813dac9bca5c9fe324f2256487d2874d305d930b4d4b37c"
 
 [[package]]
 name = "rustversion"

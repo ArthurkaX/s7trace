@@ -13,6 +13,16 @@ The repository URL recorded in the published package metadata is no longer
 available. This project therefore vendors the reviewed source snapshot instead
 of depending on that repository.
 
+It also includes a modified source copy of the `rust7` crate under
+`vendor/rust7`.
+
+- Package: `rust7` 0.1.2
+- Upstream author: Davide Nardella
+- Published package: <https://crates.io/crates/rust7/0.1.2>
+- Repository: <https://github.com/davenardella/rust7>
+- Declared license: MIT (the license text is in `vendor/rust7/LICENSE`)
+- Local modifications: see `vendor/rust7/FORK-PATCH-NOTES.md`
+
 All other Rust dependencies are resolved by Cargo. Their authors and license
 metadata are available from their package manifests and the corresponding
 entries in `Cargo.lock`.

@@ -370,19 +370,12 @@ fn reconnects_after_the_plc_drops_the_connection() {
     }
 }
 
-/// A data section too short to hold the item (here: none at all, or the item
-/// header cut off) is an error, never an empty or partial value.
+/// A data section too short to hold the item (none at all, part of it, or the
+/// item header cut off) is a protocol error, never an empty or partial value.
 #[test]
 fn a_short_answer_is_an_error_not_an_empty_value() {
     for backend in BACKENDS {
-        // rust7 copies whatever payload arrives into a zeroed buffer, so an
-        // answer with an item header and a short or missing payload reads as
-        // zeros there (a limit of the third-party crate, noted in the
-        // report); it does reject answers cut inside the header.
-        let limits: &[usize] = match backend {
-            Backend::Turbos7 => &[0, 2, 4, 5],
-            Backend::Rust7 => &[0, 2],
-        };
+        let limits: &[usize] = &[0, 2, 4, 5];
         for &limit in limits {
             let sim = Sim::start(two_dbs(480));
             sim.write(1, 0, &[0x12, 0x34, 0x56, 0x78]);
@@ -393,9 +386,22 @@ fn a_short_answer_is_an_error_not_an_empty_value() {
             let what = format!("{backend:?}, answer cut to {limit} data bytes");
             match c.read_db(1, 0, 2) {
                 Ok(data) => panic!("{what}: read_db returned {data:?}"),
-                Err(e) => assert!(!e.is_link_failure(), "{what}: {e:?}"),
+                Err(e) => assert!(matches!(e, PlcError::ProtocolError(_)), "{what}: {e:?}"),
             }
-            assert!(c.is_connected(), "{what}");
+            // An answer cut inside the item header leaves rust7 mid-telegram,
+            // so it drops the connection; one cut after the header was read
+            // whole and the stream is in step. turbos7 reads whole frames.
+            let in_step = !matches!(backend, Backend::Rust7) || limit >= 4;
+            assert_eq!(c.is_connected(), in_step, "{what}");
+            // Reconnect with whole answers: connecting is itself a read.
+            let reconnect = |c: &mut Box<dyn PlcClient>| {
+                sim.truncate_answers(None);
+                c.connect().unwrap();
+                sim.truncate_answers(Some(limit));
+            };
+            if !in_step {
+                reconnect(&mut c);
+            }
             for items in [vec![item(1, 0, 2)], vec![item(1, 0, 2), item(1, 2, 2)]] {
                 match c.read_multi(&items) {
                     Ok(results) => {
@@ -408,19 +414,19 @@ fn a_short_answer_is_an_error_not_an_empty_value() {
                             );
                         }
                     }
-                    Err(e) => assert!(!e.is_link_failure(), "{what}: {e:?}"),
+                    // Out of step, the first item drops the connection and the
+                    // rest of the batch finds it gone: a link failure, retried
+                    // after a reconnect, which records nothing either.
+                    Err(e) => assert!(!e.is_link_failure() || !in_step, "{what}: {e:?}"),
+                }
+                if !c.is_connected() {
+                    reconnect(&mut c);
                 }
             }
 
-            // turbos7 reads whole frames, so its connection is fine
-            // afterwards. rust7 may be left out of step with the stream by
-            // an answer shorter than it expects (a legacy fallback backend,
-            // noted in the report): it reconnects.
+            // The next whole answer reads correctly: no reconnect was needed
+            // where the connection was kept.
             sim.truncate_answers(None);
-            if matches!(backend, Backend::Rust7) {
-                c.disconnect();
-                c.connect().unwrap();
-            }
             let after = c
                 .read_db(1, 0, 2)
                 .unwrap_or_else(|e| panic!("{what}: after: {e:?}"));

@@ -58,6 +58,22 @@ impl Snap7Client {
     }
 
     /// Map rust7 errors to our PlcError.
+    /// Whether the connection cannot be used after this error: it is gone, or
+    /// rust7 gave up on a telegram part-way and left the rest in the socket.
+    /// `S7ShortData` is not one of them: that answer was read whole.
+    fn leaves_stream_out_of_step(err: &S7Error) -> bool {
+        matches!(
+            err,
+            S7Error::ConnectionClosed
+                | S7Error::TcpConnectionFailed
+                | S7Error::NotConnected
+                | S7Error::Io(_)
+                | S7Error::IsoInvalidHeader
+                | S7Error::IsoFragmentedPacket
+                | S7Error::IsoInvalidTelegram
+        )
+    }
+
     fn map_error(err: &S7Error, context: &str) -> PlcError {
         use PlcError::*;
         use S7Error::*;
@@ -92,7 +108,7 @@ impl Snap7Client {
                 address: context.to_string(),
                 detail: err.to_string(),
             },
-            S7Unspecified => ProtocolError(format!("{}: {err}", context)),
+            S7Unspecified | S7ShortData => ProtocolError(format!("{}: {err}", context)),
             NotConnected => {
                 if context.contains("connect") {
                     PlcUnavailable(format!("{}: {err}", context))
@@ -128,6 +144,16 @@ impl PlcClient for Snap7Client {
                 let mut buf = vec![0u8; 4];
                 match self.inner.read_db(1, 0, &mut buf) {
                     Ok(_) => debug!("PDU test read succeeded"),
+                    // A telegram abandoned part-way leaves the rest in the
+                    // socket; every later read would be answered out of step.
+                    Err(e) if Self::leaves_stream_out_of_step(&e) => {
+                        self.inner.disconnect();
+                        self.connected = false;
+                        let plc_err =
+                            Self::map_error(&e, &format!("connect to {ip}: PDU test read"));
+                        error!("{}", plc_err);
+                        return Err(plc_err);
+                    }
                     Err(e) => debug!("PDU test read (expected if DB1 empty): {e}"),
                 }
                 Ok(())
@@ -175,13 +201,10 @@ impl PlcClient for Snap7Client {
                 let plc_err = Self::map_error(&e, &context);
 
                 // Mark disconnected on transport errors so poller reconnects
-                if matches!(
-                    &e,
-                    S7Error::ConnectionClosed
-                        | S7Error::TcpConnectionFailed
-                        | S7Error::NotConnected
-                        | S7Error::Io(_)
-                ) {
+                // Link loss, and a telegram rust7 gave up on part-way (it leaves
+                // the rest in the socket): the stream is out of step, so
+                // reconnect. A short but whole answer (`S7ShortData`) is not.
+                if Self::leaves_stream_out_of_step(&e) {
                     // Drop the stale socket too, so a later connect() starts clean.
                     self.inner.disconnect();
                     self.connected = false;

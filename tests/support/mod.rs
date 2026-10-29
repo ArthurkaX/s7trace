@@ -140,11 +140,17 @@ impl Server {
     /// Start the server on `db` with the HTTP transport on a free port, and
     /// wait until that port accepts connections.
     pub fn start(db: &Path) -> Server {
+        Server::start_with_env(db, &[])
+    }
+
+    /// [`Server::start`] with extra environment variables for the server.
+    pub fn start_with_env(db: &Path, env: &[(&str, &str)]) -> Server {
         let http_port = free_port();
         let log = db.with_extension("server.log");
         let log_file = File::create(&log).expect("create server log");
         let mut cmd = Command::new(BIN);
         clean_env(&mut cmd);
+        cmd.envs(env.iter().copied());
         cmd.arg("--db")
             .arg(db)
             .args(["server", "--noui", "--no-startup-vacuum", "--http-bind"])

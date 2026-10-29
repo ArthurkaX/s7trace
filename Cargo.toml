@@ -16,6 +16,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 parking_lot = "0.12"
 regex = "1"
 rusqlite = { version = "0.34", features = ["bundled"] }
+# The published crate is patched to the reviewed source copy in vendor/rust7.
 rust7 = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -38,3 +39,4 @@ windows-sys = { version = "0.59", features = [
 
 [patch.crates-io]
 turbos7 = { path = "vendor/turbos7" }
+rust7 = { path = "vendor/rust7" }

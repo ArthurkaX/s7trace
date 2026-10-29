@@ -5,7 +5,7 @@
 ///
 /// On connect failure (PLC unreachable) the server logs an error and
 /// the poller will retry on the next cycle.
-use crate::plc::client::PlcClient;
+use crate::plc::client::{read_multi_one_by_one, PlcClient};
 use crate::types::*;
 use rust7::client::{S7Client as Rust7Inner, S7Error};
 use std::collections::HashMap;
@@ -192,15 +192,7 @@ impl PlcClient for Snap7Client {
     }
 
     fn read_multi(&mut self, items: &[ReadItem]) -> Result<Vec<ReadResult>, PlcError> {
-        let mut results = Vec::with_capacity(items.len());
-        for item in items {
-            let data = self.read_db(item.db_num, item.start, item.len)?;
-            results.push(ReadResult {
-                item: item.clone(),
-                data,
-            });
-        }
-        Ok(results)
+        read_multi_one_by_one(self, items)
     }
 
     fn label(&self) -> String {
@@ -286,15 +278,7 @@ impl PlcClient for MockPlcClient {
     }
 
     fn read_multi(&mut self, items: &[ReadItem]) -> Result<Vec<ReadResult>, PlcError> {
-        let mut results = Vec::with_capacity(items.len());
-        for item in items {
-            let data = self.read_db(item.db_num, item.start, item.len)?;
-            results.push(ReadResult {
-                item: item.clone(),
-                data,
-            });
-        }
-        Ok(results)
+        read_multi_one_by_one(self, items)
     }
 
     fn label(&self) -> String {

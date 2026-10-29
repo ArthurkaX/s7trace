@@ -5,7 +5,7 @@ mod support;
 
 use rusqlite::OptionalExtension;
 use std::path::Path;
-use support::s7sim::{Sim, SimConfig};
+use support::s7sim::{PduKind, RequestLog, Sim, SimConfig, RC_ADDRESS_OUT_OF_RANGE, RC_SUCCESS};
 use support::{admin_sql, now_us, open_db, s7trace, s7trace_ok, Server, TempDir};
 
 fn sim_config() -> SimConfig {
@@ -473,6 +473,68 @@ fn a_bad_tag_in_a_block_read_leaves_the_plan_and_frees_its_neighbour() {
             .unwrap();
         (ok >= 3).then_some(())
     });
+    assert!(sim.unknown_requests().is_empty());
+    server.stop();
+}
+
+/// Failed poll cycles recorded since `since_us`: (count, first error).
+fn failed_cycles(db: &Path, since_us: i64) -> (i64, Option<String>) {
+    open_db(db)
+        .query_row(
+            "SELECT COUNT(*), MIN(error) FROM poll_cycle WHERE ok = 0 AND started_ts >= ?1",
+            [since_us],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+/// The PLC answers one item of a multi-read with an error (an offset past
+/// the end of the DB). The other items of that read, and the reads of other
+/// DBs, keep their values in the same cycle; only the offending tag is
+/// marked bad, with the address class.
+#[test]
+fn one_bad_item_in_a_multi_read_fails_only_its_tag() {
+    let dir = TempDir::new("sim-server-bad-item");
+    let db = dir.path().join("s7trace.db");
+    let sim = Sim::start(sim_config());
+    let good = vec![
+        int("good_a", 1, 0, "i16", &111i16.to_be_bytes(), 111),
+        int("good_b", 1, 40, "i16", &222i16.to_be_bytes(), 222),
+        int("other_db", 2, 0, "u16", &333u16.to_be_bytes(), 333),
+    ];
+    write_values(&sim, &good);
+    let mut all = good;
+    // DB1 is 64 bytes long.
+    all.insert(2, int("past_end", 1, 200, "i16", &[0, 0], 0));
+    seed(&db, &sim.host(), &all);
+    let server = Server::start(&db);
+
+    let good: Vec<Tag> = all.into_iter().filter(|t| t.name != "past_end").collect();
+    wait_for_values(&server, &db, &good, 0, "samples of the good tags");
+    server.wait("the offending tag marked bad", || {
+        (bad_states(&db)
+            == vec![
+                (0, None),
+                (0, None),
+                (1, Some("address_out_of_range".into())),
+                (0, None),
+            ])
+        .then_some(())
+    });
+    // The first read of DB1 was one multi-read with the bad item in it.
+    let first = sim
+        .read_vars()
+        .into_iter()
+        .find(|r| matches!(&r.kind, PduKind::ReadVar { items, .. } if *items == 3));
+    assert!(
+        matches!(first, Some(RequestLog { kind: PduKind::ReadVar { return_codes, .. }, .. })
+            if return_codes == vec![RC_SUCCESS, RC_SUCCESS, RC_ADDRESS_OUT_OF_RANGE]),
+        "{:#?}",
+        sim.read_vars()
+    );
+    // No cycle failed: the bad item is not a link or a batch error.
+    assert_eq!(failed_cycles(&db, 0), (0, None));
+    assert_eq!(plc_state(&db), ("online".to_string(), None));
     assert!(sim.unknown_requests().is_empty());
     server.stop();
 }

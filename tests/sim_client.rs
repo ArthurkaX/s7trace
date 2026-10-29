@@ -311,16 +311,24 @@ fn unknown_db_is_an_item_error_on_a_live_connection() {
             "{backend:?}: {err:?}"
         );
 
-        // In a multi-read, turbos7 fails the batch on the failed item;
-        // rust7 reads item by item and fails like read_db.
-        let err = c.read_multi(&[item(1, 0, 2), item(99, 0, 2)]).unwrap_err();
-        match backend {
-            Backend::Turbos7 => assert!(
-                matches!(&err, PlcError::ProtocolError(d) if d.contains("DB99") && d.contains("error_code=Some(10)")),
-                "{err:?}"
-            ),
-            Backend::Rust7 => assert!(matches!(err, PlcError::AddressOutOfRange { .. }), "{err:?}"),
-        }
+        // In a multi-read the refused item fails alone, on both backends:
+        // the other items keep their data.
+        let results = c
+            .read_multi(&[item(1, 0, 2), item(99, 0, 2), item(1, 0, 1)])
+            .unwrap();
+        assert_eq!(results.len(), 3, "{backend:?}");
+        assert_eq!(results[0].data, vec![0x12, 0x34], "{backend:?}");
+        assert!(results[0].error.is_none());
+        assert!(
+            matches!(&results[1].error, Some(PlcError::AddressOutOfRange { .. })),
+            "{backend:?}: {:?}",
+            results[1].error
+        );
+        assert!(results[1].data.is_empty());
+        assert_eq!(results[2].data, vec![0x12], "{backend:?}");
+        // A lone refused item in the last batch, after a good one.
+        let results = c.read_multi(&[item(1, 0, 2), item(99, 0, 2)]).unwrap();
+        assert!(results[0].error.is_none() && results[1].error.is_some());
         assert!(sim
             .read_vars()
             .iter()

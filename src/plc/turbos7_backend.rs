@@ -231,7 +231,18 @@ impl PlcClient for Turbo7Client {
                         self.inner = None;
                     }
                 }
-                let results = res.map_err(|e| plc_error_from_turbos7(&e))?;
+                // A one-item batch goes through the single-item parser, which
+                // reports the item's error as an error of the whole call.
+                let results = match res {
+                    Err(e @ turbos7::Error::PlcError { .. }) if batch.len() == 1 => {
+                        all_results.push(ReadResult::failed(
+                            batch[0].clone(),
+                            plc_error_from_turbos7(&e),
+                        ));
+                        continue;
+                    }
+                    res => res.map_err(|e| plc_error_from_turbos7(&e))?,
+                };
 
                 // Truncation: fewer items came back than we asked for. Lower the
                 // cap and retry the whole read (unless we are already at 1).
@@ -265,17 +276,20 @@ impl PlcClient for Turbo7Client {
                         results.len()
                     )));
                 }
-                for (item, r) in batch.iter().zip(results.iter()) {
-                    if !r.success {
-                        return Err(PlcError::ProtocolError(format!(
-                            "read_multi batch {}: item DB{} @{} failed (error_code={:?})",
-                            batch_idx, item.db_num, item.start, r.error_code
-                        )));
+                // An item error is that item's: the others keep their data.
+                all_results.extend(batch.iter().zip(results).map(|(item, r)| {
+                    if r.success {
+                        ReadResult::ok(item.clone(), r.data)
+                    } else {
+                        let code = r.error_code.unwrap_or(0);
+                        ReadResult::failed(
+                            item.clone(),
+                            plc_error_from_turbos7(&turbos7::Error::PlcError {
+                                code: code as u16,
+                                message: format!("Item error: 0x{code:02X}"),
+                            }),
+                        )
                     }
-                }
-                all_results.extend(batch.iter().zip(results).map(|(item, r)| ReadResult {
-                    item: item.clone(),
-                    data: r.data,
                 }));
             }
 

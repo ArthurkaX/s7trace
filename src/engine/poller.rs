@@ -346,6 +346,40 @@ impl PlcPoller {
                         });
                         for (item_idx, result) in results.iter().enumerate() {
                             let item = &span.multi_items[item_idx];
+                            if let Some(item_err) = &result.error {
+                                // The PLC refused this item only. Keep the
+                                // other items' values and settle which of
+                                // its tags are really at fault.
+                                warn!(
+                                    "PLC {}: multi-read item DB{} @{} failed: {}",
+                                    self.plc_name, item.db_num, item.start, item_err
+                                );
+                                if let Err(link_err) = self.probe_failed_item(
+                                    client,
+                                    span,
+                                    item,
+                                    span_id,
+                                    &mut samples,
+                                    &mut rollups,
+                                    &mut state_intervals,
+                                    &mut event_markers,
+                                    &mut bad_tags,
+                                ) {
+                                    return Ok(self.aborted_cycle(
+                                        seq,
+                                        started,
+                                        started_ts,
+                                        link_err,
+                                        samples,
+                                        spans,
+                                        rollups,
+                                        state_intervals,
+                                        bad_tags,
+                                        event_markers,
+                                    ));
+                                }
+                                continue;
+                            }
                             for &tag_id in &span.tag_ids {
                                 if let Some(tag) = self.find_tag_in_plan(tag_id).cloned() {
                                     let tag_end = tag.byte_offset + tag.byte_size;
@@ -461,6 +495,69 @@ impl PlcPoller {
             event_markers,
             link_failure: None,
         })
+    }
+
+    /// Read the tags of one refused multi-read item on their own. A tag that
+    /// reads fine is recorded as usual; one that fails is reported bad. Only
+    /// a link failure is returned, to abort the cycle.
+    #[allow(clippy::too_many_arguments)]
+    fn probe_failed_item(
+        &mut self,
+        client: &mut dyn PlcClient,
+        span: &ReadSpan,
+        item: &ReadItem,
+        span_id: i64,
+        samples: &mut Vec<SampleRecord>,
+        rollups: &mut Vec<RollupRecord>,
+        state_intervals: &mut Vec<StateIntervalRecord>,
+        event_markers: &mut Vec<EventMarkerRecord>,
+        bad_tags: &mut Vec<BadTagRecord>,
+    ) -> Result<(), PlcError> {
+        for &tag_id in &span.tag_ids {
+            let Some(tag) = self.find_tag_in_plan(tag_id).cloned() else {
+                continue;
+            };
+            if tag.byte_offset < item.start
+                || tag.byte_offset + tag.byte_size > item.start + item.len
+            {
+                continue;
+            }
+            match client.read_db(tag.db_num, tag.byte_offset, tag.byte_size) {
+                Ok(data) if data.len() >= tag.byte_size => self.decode_and_store_tag(
+                    &tag,
+                    &data[..tag.byte_size],
+                    span_id,
+                    samples,
+                    rollups,
+                    state_intervals,
+                    event_markers,
+                ),
+                Ok(data) => {
+                    warn!(
+                        "tag {} ({}): single read too short ({} of {} bytes)",
+                        tag.name,
+                        tag.address,
+                        data.len(),
+                        tag.byte_size
+                    );
+                }
+                Err(e) if e.is_link_failure() => return Err(e),
+                Err(e) => {
+                    let bad_class = e.bad_class();
+                    let detail = e.detail().to_string();
+                    warn!(
+                        "PLC {}: tag {} ({}) localized bad: {}: {}",
+                        self.plc_name, tag.name, tag.address, bad_class, detail
+                    );
+                    bad_tags.push(BadTagRecord {
+                        tag_id,
+                        bad_class,
+                        detail,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Probe each tag of a failed span with an individual read, so a span

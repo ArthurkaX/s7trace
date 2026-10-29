@@ -714,7 +714,31 @@ pub struct ReadItem {
 #[derive(Debug, Clone)]
 pub struct ReadResult {
     pub item: ReadItem,
+    /// The bytes read; empty when `error` is set.
     pub data: Vec<u8>,
+    /// Set when the PLC refused or garbled this item only (a DB that does
+    /// not exist, an address past its end, a short answer). The other items
+    /// of the same read are unaffected. Never a link failure: those fail
+    /// the whole `read_multi`.
+    pub error: Option<PlcError>,
+}
+
+impl ReadResult {
+    pub fn ok(item: ReadItem, data: Vec<u8>) -> Self {
+        ReadResult {
+            item,
+            data,
+            error: None,
+        }
+    }
+
+    pub fn failed(item: ReadItem, error: PlcError) -> Self {
+        ReadResult {
+            item,
+            data: Vec::new(),
+            error: Some(error),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

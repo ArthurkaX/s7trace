@@ -14,11 +14,11 @@
 //! `S7TRACE_PLC_BACKEND=turbos7|rust7|mock` selects the implementation
 //! at server startup time. Default: `turbos7`.
 
-use crate::engine::plan::{
+use crate::plc::client::PlcClient;
+use crate::plc::framing::{
     pad_even, S7_MULTI_REQ_HEADER, S7_MULTI_REQ_PER_ITEM, S7_MULTI_RESP_HEADER,
     S7_MULTI_RESP_PER_ITEM, S7_PDU_SAFETY_MARGIN,
 };
-use crate::plc::client::PlcClient;
 use crate::types::*;
 use std::ops::Range;
 use std::sync::OnceLock;

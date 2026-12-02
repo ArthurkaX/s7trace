@@ -73,5 +73,5 @@ size cannot repair an item that extends beyond the DB.
 ## Related code
 
 - `src/plc/turbos7_backend.rs` — batching, adaptive cap, and tests.
-- `src/engine/plan.rs` — shared S7 framing constants and padding helper.
+- `src/plc/framing.rs` — shared S7 framing constants and padding helper.
 - `src/plc/client.rs` — backend-neutral `PlcClient` contract.

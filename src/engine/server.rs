@@ -21,9 +21,9 @@ use tracing::{error, info, warn};
 
 use crate::api;
 use crate::db;
-use crate::engine::health::CollectorHealth;
 use crate::engine::poller::{OverrunMode, PollResult, PollerHandle};
 use crate::engine::snapshot::Snapshot;
+use crate::health::CollectorHealth;
 use crate::plc::client::PlcClient;
 use crate::plc::{create_plc_handle, PlcHandle};
 use crate::types::*;

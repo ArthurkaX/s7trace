@@ -29,7 +29,7 @@
 mod handlers;
 mod status;
 
-use crate::engine::health::CollectorHealth;
+use crate::health::CollectorHealth;
 use crate::version;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
@@ -351,7 +351,7 @@ fn urldecode(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::db::schema;
-    use crate::engine::health::CollectorHealth;
+    use crate::health::CollectorHealth;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::Duration;

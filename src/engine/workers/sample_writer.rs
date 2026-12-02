@@ -11,9 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
-use crate::engine::health::CollectorHealth;
 use crate::engine::server::SampleBatch;
 use crate::engine::snapshot::Snapshot;
+use crate::health::CollectorHealth;
 use crate::types::*;
 
 fn write_samples(conn: &Connection, batch: &SampleBatch) -> Result<(), anyhow::Error> {

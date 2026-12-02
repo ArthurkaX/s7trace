@@ -6,10 +6,10 @@ use std::sync::Arc;
 use tracing::{info, warn};
 
 use crate::db;
-use crate::engine::health::CollectorHealth;
 use crate::engine::poller::OverrunMode;
 use crate::engine::server::{PduCache, PlcRegistry, PollerRegistry, SampleBatch};
 use crate::engine::snapshot::Snapshot;
+use crate::health::CollectorHealth;
 use crate::types::*;
 
 #[allow(clippy::too_many_arguments)]

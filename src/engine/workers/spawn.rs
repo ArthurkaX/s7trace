@@ -5,10 +5,10 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use tracing::{debug, info};
 
-use crate::engine::health::CollectorHealth;
 use crate::engine::plan::build_plan;
 use crate::engine::poller::{spawn_poller, OverrunMode};
 use crate::engine::server::{PduCache, PlcRegistry, PollerRegistry, SampleBatch};
+use crate::health::CollectorHealth;
 use crate::types::*;
 
 /// Spawn a poller for one (plc, poll_group) pair.

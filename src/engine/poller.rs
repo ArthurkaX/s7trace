@@ -1,9 +1,9 @@
+use crate::engine::storage::{self, HookState, RollupPayload, WriteDecision};
 /// Poll cycle scheduler and executor.
 ///
 /// Manages per-PLC polling with configurable periods and overrun behavior
 /// (`skip_missed_ticks` by default per architecture doc).
-use crate::engine::health::GroupHealth;
-use crate::engine::storage::{self, HookState, RollupPayload, WriteDecision};
+use crate::health::GroupHealth;
 use crate::plc::client::PlcClient;
 use crate::plc::PlcHandle;
 use crate::types::*;
@@ -1150,7 +1150,7 @@ mod tests {
     /// stop. The handle must report that gap so the supervisor can act on it.
     #[test]
     fn a_poller_that_loses_its_writer_is_reported_dead() {
-        use crate::engine::health::CollectorHealth;
+        use crate::health::CollectorHealth;
         use crate::plc::spawn_actor;
 
         let mut mock = MockPlcClient::new("test");
@@ -1206,7 +1206,7 @@ mod tests {
     /// restarted by the supervisor.
     #[test]
     fn a_stopped_poller_is_not_reported_dead() {
-        use crate::engine::health::CollectorHealth;
+        use crate::health::CollectorHealth;
         use crate::plc::spawn_actor;
 
         let mut mock = MockPlcClient::new("test");

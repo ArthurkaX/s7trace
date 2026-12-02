@@ -1,4 +1,4 @@
-use crate::engine::health::{GroupHealth, LatencySummary};
+use crate::health::{GroupHealth, LatencySummary};
 use crate::types::now_us;
 use crate::version;
 use std::sync::Arc;

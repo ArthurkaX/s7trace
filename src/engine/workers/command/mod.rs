@@ -13,10 +13,10 @@ use std::time::Duration;
 use tracing::{debug, error, info};
 
 use crate::db;
-use crate::engine::health::CollectorHealth;
 use crate::engine::poller::OverrunMode;
 use crate::engine::server::{PduCache, PlcRegistry, PollerRegistry, SampleBatch};
 use crate::engine::snapshot::Snapshot;
+use crate::health::CollectorHealth;
 use crate::types::*;
 
 /// Execute a PLC read command.

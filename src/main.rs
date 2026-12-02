@@ -20,6 +20,7 @@ mod codec;
 mod db;
 mod engine;
 mod handlers;
+mod health;
 mod import;
 mod platform;
 mod plc;

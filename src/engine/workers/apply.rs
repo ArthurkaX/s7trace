@@ -9,9 +9,9 @@ use std::time::Duration;
 use tracing::{error, info};
 
 use crate::db;
-use crate::engine::health::CollectorHealth;
 use crate::engine::poller::OverrunMode;
 use crate::engine::server::{PduCache, PlcRegistry, PollerRegistry, SampleBatch};
+use crate::health::CollectorHealth;
 use crate::types::*;
 
 #[allow(clippy::too_many_arguments)]

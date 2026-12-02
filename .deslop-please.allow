@@ -1,0 +1,23 @@
+# Architectural findings judged to be the design, not debt (deslop report of 2026-12-02).
+# Run
+#   deslop-please --allow .deslop-please.allow
+# and fix a new error from first principles; add it here only with a reason beside it.
+# Debt that is known and not yet paid is deliberately NOT listed, so it keeps showing.
+
+# The data-access layer: one module per concern (schema and migrations, command queue,
+# config apply, tag validation, lifecycle markers, sample export), each holding the SQL
+# for it. Its callers are the server's workers, the HTTP API and the CLI handlers, and
+# each calls the few functions of its concern directly; a narrower front would only
+# forward to them.
+shallow-module s7trace::db
+
+# One handler per CLI command, dispatched from main.rs: the module's surface is the
+# command list itself, and each handler is called from its command's match arm there.
+shallow-module s7trace::handlers
+
+# The CLI front end's toolkit that every handler uses: the clap definitions (args),
+# the --json envelope and stable error codes (output, CliError), text/JSON formatting,
+# the HTTP client for -r (remote) and waiting on queued commands (queue). The
+# functions shown are the ones handlers call; they are many small, separate helpers,
+# not one abstraction with a narrow front.
+shallow-module s7trace::cli

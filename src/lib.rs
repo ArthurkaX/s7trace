@@ -9,6 +9,7 @@ pub mod cli;
 pub mod codec;
 pub mod db;
 pub mod engine;
+pub mod import;
 pub mod platform;
 pub mod plc;
 pub mod types;

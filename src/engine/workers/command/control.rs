@@ -459,7 +459,7 @@ pub(super) fn execute_control(
                 })?;
 
             // Parse signals
-            let signals = crate::cli::import::parse_signals(yaml_content)?;
+            let signals = crate::import::parse_signals(yaml_content)?;
 
             let mut imported: u32 = 0;
             let mut imported_tags: Vec<(i64, String)> = Vec::new();
@@ -478,7 +478,7 @@ pub(super) fn execute_control(
                         }
                     }
                 } else {
-                    match crate::cli::import::infer_type(&sig.address) {
+                    match crate::import::infer_type(&sig.address) {
                         Ok(dt) => dt,
                         Err(e) => {
                             failures.push((sig.name.clone(), e.to_string()));

@@ -6,10 +6,10 @@ use rusqlite::Connection;
 use crate::cli::args::Cli;
 use crate::cli::output::{self, fail, CliError};
 use crate::cli::queue;
+use crate::db;
 use crate::plc::create_plc_client;
 use crate::server_base;
 use crate::types::*;
-use crate::{cli, db};
 
 pub(crate) fn handle_tag_import(
     cli: &Cli,
@@ -79,7 +79,7 @@ pub(crate) fn handle_tag_import(
         .map_err(|e| fail(ErrorCode::InvalidArgument, format!("reading '{file}': {e}")))?;
 
     // Parse signals
-    let signals = cli::import::parse_signals(&content)
+    let signals = crate::import::parse_signals(&content)
         .map_err(|e| fail(ErrorCode::InvalidArgument, format!("{file}: {e:#}")))?;
 
     // Import each signal, collecting errors
@@ -102,7 +102,7 @@ pub(crate) fn handle_tag_import(
                 }
             }
         } else {
-            match cli::import::infer_type(&sig.address) {
+            match crate::import::infer_type(&sig.address) {
                 Ok(dt) => dt,
                 Err(e) => {
                     failures.push((sig.name.clone(), e.to_string()));

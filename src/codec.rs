@@ -83,9 +83,34 @@ pub fn decode_value(
     }
 }
 
+/// Format a value based on data type.
+pub fn format_value(vi: Option<i64>, vf: Option<f64>) -> String {
+    match (vi, vf) {
+        (Some(i), _) => i.to_string(),
+        (_, Some(f)) => format!("{:.4}", f),
+        (None, None) => "null".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_format_value_i16() {
+        assert_eq!(format_value(Some(42), None), "42");
+    }
+
+    #[test]
+    fn test_format_value_f32() {
+        let s = format_value(None, Some(std::f64::consts::PI));
+        assert!(s.starts_with("3.14"));
+    }
+
+    #[test]
+    fn test_format_value_null() {
+        assert_eq!(format_value(None, None), "null");
+    }
 
     #[test]
     fn test_decode_i16() {

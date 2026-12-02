@@ -24,13 +24,13 @@ use std::sync::Arc;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+use crate::db;
 use crate::engine::poller::OverrunMode;
 use crate::engine::server::{PduCache, PlcRegistry, PollerRegistry, SampleBatch};
 use crate::engine::snapshot::Snapshot;
 use crate::plc::client::PlcClient;
 use crate::plc::{create_plc_handle, PRIORITY_INTERACTIVE};
 use crate::types::*;
-use crate::{cli, db};
 
 /// Actions whose logic has been migrated into [`execute`]. The server's
 /// `execute_command` routes these through the unified core; everything else
@@ -484,7 +484,7 @@ pub fn execute(ctx: &ExecCtx, op: Op) -> anyhow::Result<OpOutput> {
                         result.ts_us,
                     );
                 }
-                let val_str = cli::format::format_value(result.value_i, result.value_f);
+                let val_str = crate::codec::format_value(result.value_i, result.value_f);
                 Ok(OpOutput::ok_data(
                     format!("apply_state=pending tag_id={tag_id}"),
                     serde_json::json!({

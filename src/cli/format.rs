@@ -124,15 +124,6 @@ pub fn print_table(cols: &[String], rows: &[serde_json::Value]) {
     }
 }
 
-/// Format a value based on data type.
-pub fn format_value(vi: Option<i64>, vf: Option<f64>) -> String {
-    match (vi, vf) {
-        (Some(i), _) => i.to_string(),
-        (_, Some(f)) => format!("{:.4}", f),
-        (None, None) => "null".to_string(),
-    }
-}
-
 /// Print hex dump (read-raw output).
 pub fn print_hex_dump(data: &[u8], start: usize) {
     for (chunk_idx, chunk) in data.chunks(16).enumerate() {
@@ -201,22 +192,6 @@ mod tests {
         assert_eq!(fmt_ts_us(&v), "2026-10-28 12:20:00 UTC");
         assert_eq!(fmt_ts_us(&serde_json::Value::Null), "-");
         assert_eq!(fmt_ts_us(&serde_json::json!({})["missing"]), "-");
-    }
-
-    #[test]
-    fn test_format_value_i16() {
-        assert_eq!(format_value(Some(42), None), "42");
-    }
-
-    #[test]
-    fn test_format_value_f32() {
-        let s = format_value(None, Some(std::f64::consts::PI));
-        assert!(s.starts_with("3.14"));
-    }
-
-    #[test]
-    fn test_format_value_null() {
-        assert_eq!(format_value(None, None), "null");
     }
 
     #[test]

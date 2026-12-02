@@ -2,7 +2,7 @@
 
 use rusqlite::Connection;
 
-use crate::engine::server::PollerRegistry;
+use crate::engine::registry::PollerRegistry;
 
 pub(super) fn execute_admin(
     conn: &Connection,

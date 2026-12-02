@@ -2,6 +2,7 @@ pub mod cycle_daily;
 pub mod ops;
 pub mod plan;
 pub mod poller;
+pub mod registry;
 pub mod retention;
 pub mod server;
 pub mod snapshot;

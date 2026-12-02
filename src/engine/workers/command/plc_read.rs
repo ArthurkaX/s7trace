@@ -3,7 +3,7 @@
 use rusqlite::Connection;
 use std::sync::Arc;
 
-use crate::engine::server::PlcRegistry;
+use crate::engine::registry::PlcRegistry;
 use crate::engine::snapshot::Snapshot;
 use crate::plc::client::PlcClient;
 use crate::types::*;

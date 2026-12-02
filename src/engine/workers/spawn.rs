@@ -7,7 +7,7 @@ use tracing::{debug, info};
 
 use crate::engine::plan::build_plan;
 use crate::engine::poller::{spawn_poller, OverrunMode};
-use crate::engine::server::{PduCache, PlcRegistry, PollerRegistry, SampleBatch};
+use crate::engine::registry::{PduCache, PlcRegistry, PollerRegistry, SampleBatch};
 use crate::health::CollectorHealth;
 use crate::types::*;
 

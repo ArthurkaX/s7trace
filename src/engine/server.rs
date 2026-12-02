@@ -21,27 +21,13 @@ use tracing::{error, info, warn};
 
 use crate::api;
 use crate::db;
-use crate::engine::poller::{OverrunMode, PollResult, PollerHandle};
+use crate::engine::poller::{OverrunMode, PollerHandle};
+use crate::engine::registry::{PduCache, PlcRegistry, PollerRegistry, SampleBatch};
 use crate::engine::snapshot::Snapshot;
 use crate::health::CollectorHealth;
 use crate::plc::client::PlcClient;
-use crate::plc::{create_plc_handle, PlcHandle};
+use crate::plc::create_plc_handle;
 use crate::types::*;
-
-/// Batch of samples from one poll cycle, sent through the channel.
-pub type SampleBatch = PollResult;
-
-/// Registry of PLC connection handles, keyed by plc_id. Each value is a cheap,
-/// cloneable [`PlcHandle`] to a per-PLC actor thread that owns the connection
-/// (see `plc::actor`); cloning a handle per consumer is what lets concurrent
-/// poll groups read the same PLC without blocking each other on a shared mutex.
-pub(crate) type PlcRegistry = Arc<Mutex<HashMap<i64, PlcHandle>>>;
-
-/// Registry of running poller handles, keyed by (plc_id, poll_group_id).
-pub(crate) type PollerRegistry = Arc<Mutex<HashMap<(i64, i64), PollerHandle>>>;
-
-/// Per-PLC PDU length cache. Populated on first successful connect.
-pub(crate) type PduCache = Arc<Mutex<HashMap<i64, usize>>>;
 
 // ---------------------------------------------------------------------------
 // Server

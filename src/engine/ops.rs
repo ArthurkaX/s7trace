@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db;
 use crate::engine::poller::OverrunMode;
-use crate::engine::server::{PduCache, PlcRegistry, PollerRegistry, SampleBatch};
+use crate::engine::registry::{PduCache, PlcRegistry, PollerRegistry, SampleBatch};
 use crate::engine::snapshot::Snapshot;
 use crate::plc::client::PlcClient;
 use crate::plc::{create_plc_handle, PRIORITY_INTERACTIVE};

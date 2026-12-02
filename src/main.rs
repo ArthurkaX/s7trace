@@ -14,18 +14,12 @@ pub(crate) fn server_base(cli: &Cli) -> Option<String> {
     cli::remote_base(cli)
 }
 
-mod api;
-mod cli;
-mod codec;
-mod db;
-mod engine;
 mod handlers;
-mod health;
-mod import;
-mod platform;
-mod plc;
-mod types;
-mod version;
+
+// The binary is the command-line front end over the library: it adds only the
+// command handlers and dispatch, and uses the library's modules rather than
+// compiling a second copy of them.
+use s7trace::{cli, codec, db, engine, import, plc, types, version};
 
 use cli::args::{Cli, Command, EventAction};
 use types::*;

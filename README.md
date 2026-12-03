@@ -344,6 +344,16 @@ more:
 s7trace -r s7trace-site.example history-policy --rollup-days 730 --event-days 365
 ```
 
+On a running server that pass comes a minute after start. To be sure nothing is
+deleted when upgrading, set the windows before the new server first starts:
+any local command of the new binary migrates the database, and `admin-sql`
+then sets them (NULL keeps forever):
+
+```sh
+s7trace --local-db --db s7trace.db sql "SELECT rollup_cutoff_days, event_cutoff_days FROM history_cleanup_policy"
+s7trace --local-db --db s7trace.db admin-sql "UPDATE history_cleanup_policy SET rollup_cutoff_days = 730, event_cutoff_days = 365 WHERE poll_group_id IS NULL"
+```
+
 Rollups are the compact long-term form of samples, so give them a longer window
 than `--sample-days`; neither depends on the other. The newest `server_*` and
 `collection_*` marker of each PLC is never deleted, because startup reads it to

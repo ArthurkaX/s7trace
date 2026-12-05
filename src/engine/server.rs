@@ -475,12 +475,10 @@ impl Server {
 
             if tick.is_multiple_of(6) {
                 let conn = self.db.lock();
+                // The tags the pollers read, as `status` counts them: enabled,
+                // not bad, and in an enabled set.
                 let tag_count: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM tag WHERE enabled = 1 AND bad = 0",
-                        [],
-                        |r| r.get(0),
-                    )
+                    .query_row("SELECT COUNT(*) FROM v_active_tag", [], |r| r.get(0))
                     .unwrap_or(0);
                 let bad_count: i64 = conn
                     .query_row("SELECT COUNT(*) FROM tag WHERE bad = 1", [], |r| r.get(0))

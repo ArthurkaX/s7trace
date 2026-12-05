@@ -319,11 +319,7 @@ fn dry_run_check(db_path: &str) -> Result<()> {
     let conn = db::schema::open(db_path)?;
     let plc_count: i64 = conn.query_row("SELECT COUNT(*) FROM plc", [], |r| r.get(0))?;
     let pg_count: i64 = conn.query_row("SELECT COUNT(*) FROM poll_group", [], |r| r.get(0))?;
-    let tag_count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM tag WHERE enabled = 1 AND bad = 0",
-        [],
-        |r| r.get(0),
-    )?;
+    let tag_count: i64 = conn.query_row("SELECT COUNT(*) FROM v_active_tag", [], |r| r.get(0))?;
     let set_count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM metric_set WHERE enabled = 1",
         [],

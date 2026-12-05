@@ -84,7 +84,9 @@ impl Connection {
             0x32, 0x01, 0x00, 0x00, 0x00, 0x01,
             0x00, 0x08, 0x00, 0x00,
             0xf0, 0x00, 0x00, 0x01, 0x00, 0x01,
-            0x01, 0xe0,
+            // s7trace fork: ask for 960 (was 480); the CPU answers with the
+            // smaller of this and its own maximum.
+            0x03, 0xc0,
         ];
 
         write_with_timeout(&mut self.stream, &setup, timeout_dur).await?;

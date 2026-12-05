@@ -31,7 +31,7 @@ const TS_RES_BYTE: u8 = 0x04;
 
 // PDU related
 const TPKT_ISO_LEN: usize   = 7; // ISO Header length
-const PDU_LEN_REQ: u16      = 480; // PDU Length requested for negotiation
+const PDU_LEN_REQ: u16      = 960; // PDU Length requested for negotiation (s7trace fork: was 480)
 const ISO_CR_LEN: usize     = 22;   // Connection request telegram size 
 const ISO_CONN_REQ: u8      = 0xE0; // ISO connection requesr
 const ISO_CONN_OK: u8       = 0xD0; // ISO connection accepted
@@ -470,7 +470,10 @@ impl S7Client {
             return Err(S7Error::PduNegotiationFailed);
         }
 
-        self.pdu_length = make_u16!(pn_resp[25], pn_resp[26]);
+        // s7trace fork: never above what was asked for. The answer telegram is
+        // read into a PDU_LEN_REQ buffer, and check_iso_packet bounds it by
+        // pdu_length, so a device answering more must not raise the bound.
+        self.pdu_length = make_u16!(pn_resp[25], pn_resp[26]).min(PDU_LEN_REQ);
        
         if self.pdu_length == 0 {
             return Err(S7Error::PduNegotiationFailed);
@@ -637,12 +640,12 @@ impl S7Client {
             }
 
             // Read and check S7 Telegram
+            // s7trace fork: read the whole telegram the header declares. A
+            // single `read` may return part of it, and the rest would then be
+            // taken as the start of the next answer.
             let mut response = [0u8; PDU_LEN_REQ as usize];
-            let size_resp = stream.read(&mut response)?;
-
-            if size_resp < s7_comm_size {
-                return Err(S7Error::IsoInvalidTelegram);
-            }
+            stream.read_exact(&mut response[..s7_comm_size])?;
+            let size_resp = s7_comm_size;
 
             if response[RW_RES_OFFSET] != RES_SUCCESS {
                 match response[RW_RES_OFFSET] {
@@ -826,12 +829,11 @@ impl S7Client {
             }
 
             // Read and check S7 Telegram
+            // s7trace fork: read the whole telegram the header declares. A
+            // single `read` may return part of it, and the rest would then be
+            // taken as the start of the next answer.
             let mut response = [0u8; PDU_LEN_REQ as usize];
-            let size_resp = stream.read(&mut response)?;
-
-            if size_resp < s7_comm_size {
-                return Err(S7Error::IsoInvalidTelegram);
-            }
+            stream.read_exact(&mut response[..s7_comm_size])?;
 
             if response[RW_RES_OFFSET] != RES_SUCCESS {
                 match response[RW_RES_OFFSET] {

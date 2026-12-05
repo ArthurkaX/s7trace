@@ -49,6 +49,18 @@ polling live, zero bad tags.
 
 ---
 
+## The PDU length asked for is 960
+
+**Affected:** `src/connection.rs`, `s7_setup_communication`.
+
+**Change:** Setup Communication asks for 960 bytes instead of 480. The CPU
+answers with the smaller of that and its own maximum, so an S7-300 still
+negotiates 240 and an S7-400 480, while a CPU that takes 960 now gets it.
+Answers are already read whole (`read_tpkt` reads the length the TPKT header
+declares).
+
+---
+
 ## Other issues noticed in the multivar/write path (NOT fixed here)
 
 Out of scope for this read-only consumer, but worth flagging for upstream:

@@ -57,7 +57,7 @@ fn key(it: &ReadItem) -> (u16, usize, usize) {
 #[test]
 fn negotiates_the_pdu() {
     for backend in BACKENDS {
-        for (cfg_pdu, expected) in [(480, 480), (240, 240)] {
+        for (cfg_pdu, expected) in [(960, 960), (480, 480), (240, 240)] {
             let sim = Sim::start(two_dbs(cfg_pdu));
             let mut c = client(backend, &sim);
             assert_eq!(
@@ -74,7 +74,7 @@ fn negotiates_the_pdu() {
             assert_eq!(
                 setups,
                 vec![PduKind::Setup {
-                    requested_pdu: 480,
+                    requested_pdu: 960,
                     negotiated_pdu: expected as u16
                 }],
                 "{backend:?}"

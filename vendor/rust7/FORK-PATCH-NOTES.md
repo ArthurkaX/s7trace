@@ -26,3 +26,20 @@ so the connection stays in step and needs no reconnect. s7trace maps the error
 to `ProtocolError`, which marks the affected tags bad.
 
 The check is `<`, not `!=`: a payload longer than asked is not data loss.
+
+## The PDU length asked for is 960, and a telegram is read whole
+
+**Affected:** `src/client.rs`, `PDU_LEN_REQ`, `read_area` and `write_area`.
+
+**Change:** Setup Communication asks for 960 bytes instead of 480. The CPU
+answers with the smaller of that and its own maximum, so an S7-300 still
+negotiates 240 and an S7-400 480, while a CPU that takes 960 now gets it.
+
+**BUG fixed alongside:** the answer telegram was taken with a single
+`stream.read`, which may return only part of it; the rest was then read as the
+start of the next answer. With a larger PDU that becomes likely. The telegram
+is now read with `read_exact` for the length its ISO header declares.
+
+The negotiated length is capped at 960: the answer is read into a buffer of
+that size, and the telegram length is checked against the negotiated PDU, so a
+device answering more than was asked for would otherwise overrun it.

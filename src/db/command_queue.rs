@@ -169,22 +169,26 @@ pub fn heartbeat(conn: &Connection, command_id: i64) -> Result<()> {
 }
 
 /// Finish a command with success.
+///
+/// The state and the result are committed together: the API reads them on its
+/// own connection, and between two separate commits a client saw `done` with
+/// no result and reported "finished without a result".
 pub fn finish_ok(conn: &Connection, command_id: i64, result_json: &str) -> Result<()> {
     let now = now_us();
-    conn.execute(
-        "UPDATE command_request
-         SET state = 'done', finished_ts = ?1
-         WHERE id = ?2",
-        params![now, command_id],
-    )?;
-
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "INSERT INTO command_result (command_id, ok, result_json)
          VALUES (?1, 1, ?2)
          ON CONFLICT(command_id) DO UPDATE SET ok = 1, result_json = ?2",
         params![command_id, result_json],
     )?;
-
+    tx.execute(
+        "UPDATE command_request
+         SET state = 'done', finished_ts = ?1
+         WHERE id = ?2",
+        params![now, command_id],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -203,20 +207,21 @@ pub fn finish_bad_with(
     result_json: Option<&str>,
 ) -> Result<()> {
     let now = now_us();
-    conn.execute(
-        "UPDATE command_request
-         SET state = 'bad', finished_ts = ?1, error = ?2
-         WHERE id = ?3",
-        params![now, error, command_id],
-    )?;
-
-    conn.execute(
+    // One commit, as in `finish_ok`.
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "INSERT INTO command_result (command_id, ok, result_json, error)
          VALUES (?1, 0, ?3, ?2)
          ON CONFLICT(command_id) DO UPDATE SET ok = 0, error = ?2, result_json = ?3",
         params![command_id, error, result_json],
     )?;
-
+    tx.execute(
+        "UPDATE command_request
+         SET state = 'bad', finished_ts = ?1, error = ?2
+         WHERE id = ?3",
+        params![now, error, command_id],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 

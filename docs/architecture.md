@@ -88,10 +88,14 @@ SQLite in WAL mode (`synchronous=NORMAL`, `busy_timeout=5000`,
 `foreign_keys=ON`; see `db/schema.rs`). The initial schema lives in
 `migrations/0001_initial.sql` and is embedded in the binary at compile time.
 
-The server holds a single writer `Connection` behind a mutex, shared by the
-workers (SQLite allows one writer). The HTTP API opens its **own** WAL
-connection so read endpoints (`/status`, `/tags`, …) run concurrently with the
-sample-writer instead of queueing behind it. Latest values for reads come from
+The sample-writer has its own `Connection` (behind a mutex it shares only with
+the supervisor's short queries). The HTTP API, the command worker and the
+config-apply worker open their **own** WAL connections, so their reads run
+concurrently with the sample-writer and only their writes take turns with it
+(SQLite allows one writer at a time). A command that waits on a PLC, such as a
+read or a connect to an unreachable host, no longer holds up sample writes.
+The writer's connection waits up to 60 s for the write lock rather than the
+default 5 s, so a long write elsewhere delays a batch instead of dropping it. Latest values for reads come from
 the in-memory `Snapshot` (`engine/snapshot.rs`), not from SQLite.
 
 The HTTP layer supports optional bearer-token authentication via the

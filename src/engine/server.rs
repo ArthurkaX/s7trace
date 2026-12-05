@@ -50,10 +50,11 @@ pub struct ServerConfig {
 /// The main s7trace server. Orchestrates all workers and pollers.
 pub struct Server {
     db: Arc<Mutex<Connection>>,
-    /// Database path, kept so read-mostly subsystems (the HTTP API) can open
-    /// their *own* connection instead of sharing the writer's mutex. Under WAL
-    /// that lets `/status` & friends read concurrently with the sample-writer
-    /// rather than queueing behind every poll-cycle write.
+    /// Database path, kept so the HTTP API and the command and apply workers
+    /// can open their *own* connections instead of sharing the writer's
+    /// mutex. Under WAL they then read concurrently with the sample-writer,
+    /// and only their writes take turns with it. A shared mutex held the
+    /// writer back for as long as a command waited on a PLC.
     db_path: String,
     snapshot: Arc<Snapshot>,
     /// Liveness and runtime metrics for the collector, shared with the HTTP
@@ -268,6 +269,14 @@ impl Server {
         // Channel for poller samples
         let (sample_tx, sample_rx) = mpsc::channel::<SampleBatch>();
 
+        // The other workers write on their own connections now, and one of
+        // them may hold the write lock for long (deleting a tag's history).
+        // The writer waits for it rather than dropping a batch after the
+        // default 5 s; the backlog shows as writer lag in `/status`.
+        self.db
+            .lock()
+            .execute_batch("PRAGMA busy_timeout = 60000")?;
+
         // Start sample writer thread (with snapshot for live value updates)
         let db_writer = self.db.clone();
         let running_writer = self.running.clone();
@@ -286,7 +295,7 @@ impl Server {
             })?;
 
         // Start command worker thread (with shared registries)
-        let db_cmd = self.db.clone();
+        let db_cmd = Arc::new(Mutex::new(db::schema::open(&self.db_path)?));
         let running_cmd = self.running.clone();
         let snapshot_cmd = self.snapshot.clone();
         let plcs_cmd = self.plcs.clone();
@@ -312,7 +321,7 @@ impl Server {
             })?;
 
         // Start config apply worker thread (now with registries for plan rebuild)
-        let db_apply = self.db.clone();
+        let db_apply = Arc::new(Mutex::new(db::schema::open(&self.db_path)?));
         let running_apply = self.running.clone();
         let plcs_apply = self.plcs.clone();
         let pollers_apply = self.pollers.clone();

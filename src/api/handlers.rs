@@ -744,7 +744,14 @@ pub(crate) fn handle_sql(db: &Arc<Mutex<Connection>>, query: &[(String, String)]
             Some(rusqlite::ErrorCode::OperationInterrupted)
         );
         if is_interrupt {
-            return Response::err(503, &format!("query exceeded the {timeout_ms}ms limit"));
+            return Response::err(
+                503,
+                &format!(
+                    "query exceeded the {timeout_ms}ms limit; narrow it with indexed \
+                     columns (sample by tag_id and ts, or cycle_id; poll_cycle by \
+                     finished_ts; read_span by id) and check it with EXPLAIN QUERY PLAN"
+                ),
+            );
         }
         return Response::err(400, &format!("sql error: {e}"));
     }

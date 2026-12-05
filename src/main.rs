@@ -34,6 +34,19 @@ fn main() -> Result<()> {
         .map_err(|_| anyhow::anyhow!("s7trace main thread panicked"))?
 }
 
+/// A client command writing into a closed pipe (`sql ... | head`) ends
+/// quietly, as other command-line tools do, instead of panicking in
+/// `println!`. Rust ignores SIGPIPE by default; the server keeps that, since
+/// a client hanging up must not stop it.
+fn quiet_on_closed_pipe() {
+    // SAFETY: restores the default disposition of one signal; no handler
+    // runs Rust code.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
 fn run_main() -> Result<()> {
     use std::io::IsTerminal;
     use tracing_subscriber::EnvFilter;
@@ -49,6 +62,9 @@ fn run_main() -> Result<()> {
         .init();
 
     let cli = parse_cli();
+    if !matches!(cli.command, Some(Command::Server { .. })) {
+        quiet_on_closed_pipe();
+    }
 
     match &cli.command {
         None => {

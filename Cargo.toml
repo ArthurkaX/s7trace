@@ -24,8 +24,9 @@ turbos7 = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "signal"] }
 axum = "0.7"
 
-# The integration tests stop the server with SIGTERM on Unix.
-[target.'cfg(unix)'.dev-dependencies]
+# SIGPIPE for client commands; the integration tests also stop the server
+# with SIGTERM.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]

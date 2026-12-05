@@ -624,7 +624,7 @@ pub enum Command {
         disabled: bool,
     },
 
-    /// Create a new poll group.
+    /// Create a new poll group. Groups are global: tags of any PLC can use one.
     PollGroupAdd {
         /// Poll group name.
         #[arg(long)]
@@ -635,7 +635,7 @@ pub enum Command {
         period_ms: i64,
     },
 
-    /// Update a poll group's polling period.
+    /// Update a poll group's polling period, for every PLC that polls it.
     PollGroupSetPeriod {
         /// Poll group ID.
         #[arg(long = "id")]

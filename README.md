@@ -258,6 +258,19 @@ s7trace -r 127.0.0.1 tag-import --plc line1 --file signals.yaml \
   --set intermittent_fault --poll-group fast --validate
 ```
 
+A poll group belongs to no PLC: `poll-group-add --name fast` defines a period
+that tags of any PLC can use, and `poll-group-set-period` changes it for every
+PLC that polls the group. Give each PLC its own groups if their periods should
+differ.
+
+By default a tag stores a sample only when its value changes
+(`--storage-hook on_change`). That keeps the database small but hides how often
+the value was read: a value that stayed at 8 for an hour leaves one row.
+`--storage-hook periodic` stores every poll, so repeats (8 -> 8) and pulses one
+poll long show, at the cost of a row per tag per cycle. Set it per tag with
+`tag-add`, `tag-import` or `tag-update`. No hook sees a pulse shorter than the
+poll period: latch or count it in the PLC, or poll the tag in a faster group.
+
 ### Query the recorded evidence
 
 Query a running remote server:
@@ -280,6 +293,13 @@ tools: ask the agent to inspect the schema and construct narrow queries instead
 of dumping the entire time-series into its context. A server answers at most
 10000 rows whatever `--limit` says; a cut result says so (`truncated` in JSON,
 a note on stderr otherwise).
+
+The schema can be read through `sql` too:
+
+```sh
+s7trace -r 127.0.0.1 sql "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
+s7trace -r 127.0.0.1 sql "SELECT name, type FROM pragma_table_info('poll_cycle')"
+```
 
 To pull the raw samples of some tags over a long window, use `sample-export`
 instead. It has no row cap: it reads in pages, merges the tags in timestamp

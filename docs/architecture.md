@@ -74,7 +74,10 @@ thin validate-and-enqueue client.
   dispatches each by `CommandKind`, and writes the result.
 - **apply** (`workers/apply.rs`): applies pending configuration changes
   (`db::config_apply`) and (re)spawns the affected poller threads, so config
-  edits take effect without a restart.
+  edits take effect without a restart. Besides what the change names, every
+  apply compares the running pollers with the database (tag set, period, PDU)
+  and rebuilds those that differ, stops those with nothing left to poll, and
+  starts the missing ones.
 - **sample_writer** (`workers/sample_writer.rs`): drains the poll-result
   channel, persists samples/cycles to SQLite, and updates the in-memory
   `Snapshot`.
@@ -106,7 +109,11 @@ through HTTP. `server --noui` disables it.
 `PlcClient` is a small trait; the default backend is `turbos7` (a vendored
 pure-Rust S7 client — no native `snap7` needed). A mock backend powers tests.
 
-Multi-reads are chunked to fit the negotiated PDU. Because some PLCs (notably
+Multi-reads are chunked to fit the negotiated PDU. Both clients ask for 960
+bytes; the CPU answers with the smaller of that and its own maximum. The PLC
+actor records the size each connect negotiates, and the supervisor queues a plan
+rebuild when it differs from the size the running plans were built for (a PLC
+offline at startup is planned with the 240 default). Because some PLCs (notably
 S7-300) truncate a multi-read response even when the request fits, each client
 keeps an adaptive per-batch item cap that halves on truncation and converges to
 a value the device honours.

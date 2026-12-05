@@ -657,6 +657,12 @@ pub struct PollerHandle {
     /// outage lived exactly in the gap between the two: every poller had
     /// exited, and nothing compared the two flags to notice.
     pub health: Arc<GroupHealth>,
+    /// Ids of the tags this poller reads, sorted. A config apply compares them
+    /// with the tags the database now assigns to the group, so a poller left
+    /// reading a tag that moved away is found without knowing where it went.
+    pub tag_ids: Vec<i64>,
+    /// PDU length the read plan was built for.
+    pub pdu: usize,
 }
 
 impl PollerHandle {
@@ -725,6 +731,9 @@ pub fn spawn_poller(
     let running = Arc::new(Mutex::new(true));
     let thread_running = running.clone();
     let thread_health = health.clone();
+    let mut tag_ids: Vec<i64> = tags.iter().map(|t| t.id).collect();
+    tag_ids.sort_unstable();
+    tag_ids.dedup();
     // Claimed here, not inside the thread: the handle returned below is
     // published to the registry immediately, and a supervisor tick landing
     // before the thread got scheduled would otherwise read it as dead.
@@ -851,6 +860,8 @@ pub fn spawn_poller(
         plc_id,
         running,
         health,
+        tag_ids,
+        pdu: 0,
     }
 }
 

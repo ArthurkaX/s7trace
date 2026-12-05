@@ -23,7 +23,7 @@ use crate::types::{PlcError, ReadItem, ReadResult};
 use parking_lot::{Condvar, Mutex};
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 
@@ -89,6 +89,10 @@ struct Mailbox {
     cv: Condvar,
     shutdown: AtomicBool,
     seq: AtomicU64,
+    /// PDU length negotiated by the last successful connect; 0 before one.
+    /// Kept outside the mailbox so it can be read without queueing behind
+    /// reads.
+    pdu: AtomicUsize,
 }
 
 /// A cheap, cloneable handle to a PLC connection actor.
@@ -110,6 +114,15 @@ impl PlcHandle {
             mb: self.mb.clone(),
             priority,
             label: self.label.clone(),
+        }
+    }
+
+    /// The PDU length negotiated by the last successful connect, read without
+    /// a round trip to the actor; `None` before the first connect succeeds.
+    pub fn negotiated_pdu(&self) -> Option<usize> {
+        match self.mb.pdu.load(AtomicOrdering::Relaxed) {
+            0 => None,
+            n => Some(n),
         }
     }
 
@@ -212,6 +225,7 @@ pub fn spawn_actor(label: String, client: Arc<Mutex<dyn PlcClient + Send>>) -> P
         cv: Condvar::new(),
         shutdown: AtomicBool::new(false),
         seq: AtomicU64::new(0),
+        pdu: AtomicUsize::new(0),
     });
     let mb_thread = mb.clone();
     let thread_label = label.clone();
@@ -254,7 +268,17 @@ fn actor_loop(mb: &Arc<Mailbox>, client: &Arc<Mutex<dyn PlcClient + Send>>, labe
 
         let mut c = client.lock();
         let resp = match req.op {
-            ActorOp::Connect => ActorResp::Connect(c.connect()),
+            ActorOp::Connect => {
+                let r = c.connect();
+                if r.is_ok() {
+                    // A reconnect may land on a CPU that negotiates another
+                    // size (a replaced CPU, a changed connection resource).
+                    if let Ok(n) = c.pdu_len() {
+                        mb.pdu.store(n, AtomicOrdering::Relaxed);
+                    }
+                }
+                ActorResp::Connect(r)
+            }
             ActorOp::Disconnect => {
                 c.disconnect();
                 ActorResp::Unit

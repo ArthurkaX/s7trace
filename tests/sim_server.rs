@@ -1275,3 +1275,253 @@ fn retention_sweeps_aged_recorded_history_and_keeps_the_rest_whole() {
         assert_eq!(f[5], "-12345");
     }
 }
+
+/// Samples of `tag` recorded at or after `since_us` by cycles of `poll_group`.
+fn samples_from_group(
+    conn: &rusqlite::Connection,
+    tag: &str,
+    poll_group: i64,
+    since_us: i64,
+) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sample s
+         JOIN tag t ON t.id = s.tag_id
+         JOIN poll_cycle c ON c.id = s.cycle_id
+         WHERE t.name = ?1 AND c.poll_group_id = ?2 AND s.ts >= ?3",
+        rusqlite::params![tag, poll_group, since_us],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// Wait a few cycles of the 100 ms group, then return the time to count from:
+/// a poller stopped by an apply may still finish the cycle it was in.
+fn settle() -> i64 {
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    now_us()
+}
+
+/// True when none of `tags` gets a sample over the next several cycles of the
+/// 100 ms group.
+fn quiet_for_a_while(db: &Path, tags: &[&str]) -> bool {
+    let since = now_us();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    tags.iter().all(|t| count_samples(db, t, since) == 0)
+}
+
+#[test]
+fn a_tag_moved_to_another_group_is_read_only_there_and_an_emptied_group_stops() {
+    let dir = TempDir::new("sim-server-move-group");
+    let db = dir.path().join("s7trace.db");
+    let sim = Sim::start(sim_config());
+    let tags = tags();
+    write_values(&sim, &tags);
+    seed(&db, &sim.host(), &tags);
+    admin_sql(
+        &db,
+        "INSERT INTO poll_group (id, name, period_ms, enabled) VALUES (2, 'slow', 200, 1);",
+    );
+    let server = Server::start(&db);
+    wait_for_values(&server, &db, &tags, 0, "samples of every tag");
+    let url = server.url();
+    let move_tag = |name: &str| {
+        s7trace_ok(
+            &db,
+            &[
+                "-r",
+                &url,
+                "--remote-timeout-ms",
+                "10000",
+                "tag-update",
+                "--plc",
+                "sim",
+                "--name",
+                name,
+                "--poll-group",
+                "slow",
+            ],
+        );
+    };
+    let conn = open_db(&db);
+
+    // One tag moves: the slow group reads it, the fast group stops reading it
+    // and keeps the others.
+    move_tag("i16");
+    server.wait("i16 recorded by the slow group", || {
+        (samples_from_group(&conn, "i16", 2, 0) > 0).then_some(())
+    });
+    let since = settle();
+    server.wait("more cycles of both groups", || {
+        (samples_from_group(&conn, "i16", 2, since) > 0
+            && samples_from_group(&conn, "u16", 1, since) > 0)
+            .then_some(())
+    });
+    assert_eq!(
+        samples_from_group(&conn, "i16", 1, since),
+        0,
+        "the fast group still reads the moved tag"
+    );
+
+    // The rest move too: the fast group has nothing left and stops.
+    for t in tags.iter().filter(|t| t.name != "i16") {
+        move_tag(t.name);
+    }
+    server.wait("every tag recorded by the slow group", || {
+        tags.iter()
+            .all(|t| samples_from_group(&conn, t.name, 2, 0) > 0)
+            .then_some(())
+    });
+    let since = settle();
+    server.wait("more cycles of the slow group", || {
+        (samples_from_group(&conn, "u16", 2, since) > 0).then_some(())
+    });
+    let fast_cycles: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM poll_cycle WHERE poll_group_id = 1 AND started_ts >= ?1",
+            [since],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fast_cycles, 0, "the emptied fast group still polls");
+    assert!(sim.unknown_requests().is_empty());
+    server.stop();
+}
+
+#[test]
+fn metric_set_changes_reach_the_running_pollers() {
+    let dir = TempDir::new("sim-server-set-changes");
+    let db = dir.path().join("s7trace.db");
+    let sim = Sim::start(sim_config());
+    let tags = tags();
+    write_values(&sim, &tags);
+    seed(&db, &sim.host(), &tags);
+    let server = Server::start(&db);
+    wait_for_values(&server, &db, &tags, 0, "samples of every tag");
+    let url = server.url();
+    let remote = |args: &[&str]| {
+        let mut all = vec!["-r", url.as_str(), "--remote-timeout-ms", "10000"];
+        all.extend_from_slice(args);
+        s7trace_ok(&db, &all);
+    };
+    let conn = open_db(&db);
+
+    // A tag removed from the only set it is in is no longer recorded.
+    remote(&["set-remove-tag", "--set", "all", "--tag", "u32"]);
+    server.wait("u32 dropped from the plan", || {
+        quiet_for_a_while(&db, &["u32"]).then_some(())
+    });
+    let since = settle();
+    server.wait("the other tags still recorded", || {
+        (count_samples(&db, "u16", since) > 0).then_some(())
+    });
+    assert_eq!(count_samples(&db, "u32", since), 0);
+
+    // Disabling the set stops recording; enabling it starts it again.
+    remote(&["set-disable", "all"]);
+    let names: Vec<&str> = tags.iter().map(|t| t.name).collect();
+    server.wait("nothing recorded with the set disabled", || {
+        quiet_for_a_while(&db, &names).then_some(())
+    });
+    remote(&["set-enable", "all"]);
+    let since = now_us();
+    server.wait("recording again with the set enabled", || {
+        (count_samples(&db, "u16", since) > 0).then_some(())
+    });
+
+    // Added back, the tag is recorded again.
+    remote(&["set-add-tag", "--set", "all", "--tag", "u32"]);
+    let since = now_us();
+    server.wait("u32 recorded again", || {
+        (samples_from_group(&conn, "u32", 1, since) > 0).then_some(())
+    });
+    server.stop();
+}
+
+#[test]
+fn a_collection_started_for_named_sets_polls_only_their_groups() {
+    let dir = TempDir::new("sim-server-bound-sets");
+    let db = dir.path().join("s7trace.db");
+    let sim = Sim::start(sim_config());
+    let tags = tags();
+    write_values(&sim, &tags);
+    seed(&db, &sim.host(), &tags);
+    // u32 moves to its own group, in an enabled set the dataset is not bound
+    // to (the seed binds it to 'all' only).
+    let now = now_us();
+    admin_sql(
+        &db,
+        &format!(
+            "INSERT INTO poll_group (id, name, period_ms, enabled) VALUES (2, 'slow', 200, 1);
+             INSERT INTO metric_set (id, plc_id, name, enabled, created_ts, updated_ts)
+                 VALUES (2, 1, 'other', 1, {now}, {now});
+             UPDATE tag SET poll_group_id = 2 WHERE name = 'u32';
+             DELETE FROM metric_set_tag WHERE tag_id = (SELECT id FROM tag WHERE name = 'u32');
+             INSERT INTO metric_set_tag (metric_set_id, tag_id, plc_id, created_ts)
+                 SELECT 2, id, 1, {now} FROM tag WHERE name = 'u32';"
+        ),
+    );
+    let server = Server::start(&db);
+    let others: Vec<Tag> = tags.into_iter().filter(|t| t.name != "u32").collect();
+    wait_for_values(&server, &db, &others, 0, "samples of the bound set's tags");
+
+    // An apply (here, a tag leaving the bound set) must not start the
+    // unbound set's group either.
+    let url = server.url();
+    s7trace_ok(
+        &db,
+        &[
+            "-r",
+            &url,
+            "--remote-timeout-ms",
+            "10000",
+            "set-remove-tag",
+            "--set",
+            "all",
+            "--tag",
+            "u16",
+        ],
+    );
+    server.wait("u16 dropped from the plan", || {
+        quiet_for_a_while(&db, &["u16"]).then_some(())
+    });
+    let since = now_us();
+    server.wait("the bound set still recorded", || {
+        (count_samples(&db, "i16", since) > 0).then_some(())
+    });
+    assert_eq!(
+        count_samples(&db, "u32", 0),
+        0,
+        "the unbound set was polled"
+    );
+    server.stop();
+}
+
+#[test]
+fn a_plc_offline_at_startup_is_replanned_for_the_pdu_it_negotiates() {
+    let dir = TempDir::new("sim-server-late-pdu");
+    let db = dir.path().join("s7trace.db");
+    let port = support::free_port();
+    let tags = tags();
+    seed(&db, &format!("127.0.0.1:{port}"), &tags);
+    let server = Server::start(&db);
+    server.wait("the startup connect to fail", || {
+        server
+            .log_text()
+            .contains("connect failed at startup")
+            .then_some(())
+    });
+
+    let sim = Sim::start_on(port, sim_config());
+    write_values(&sim, &tags);
+    server.wait("the plans rebuilt for the negotiated PDU", || {
+        server
+            .log_text()
+            .contains("PDU length 240 -> 480")
+            .then_some(())
+    });
+    let since = now_us();
+    wait_for_values(&server, &db, &tags, since, "samples after the replan");
+    assert!(sim.unknown_requests().is_empty());
+    server.stop();
+    sim.stop();
+}

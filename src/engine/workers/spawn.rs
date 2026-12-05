@@ -36,9 +36,6 @@ pub(crate) fn spawn_one_poller(
         debug!("PLC {} group {}: no active tags, skipping", plc_name, pg_id);
         return Ok(false);
     }
-    let pdu_payload = pdu_cache.lock().get(&plc_id).copied().unwrap_or(240);
-    let max_gap = 8;
-    let plan = build_plan(plc_id, pg_id, &tags, pdu_payload, max_gap);
 
     // Get client
     let client = {
@@ -48,9 +45,24 @@ pub(crate) fn spawn_one_poller(
             .ok_or_else(|| anyhow::anyhow!("PLC {plc_id} not in registry"))?
     };
 
+    // The size the connection last negotiated wins over the cache: the cache
+    // is filled once at startup and holds the 240 default for a PLC that was
+    // offline then.
+    let pdu_payload = {
+        let mut cache = pdu_cache.lock();
+        let pdu = client
+            .negotiated_pdu()
+            .or_else(|| cache.get(&plc_id).copied())
+            .unwrap_or(240);
+        cache.insert(plc_id, pdu);
+        pdu
+    };
+    let max_gap = 8;
+    let plan = build_plan(plc_id, pg_id, &tags, pdu_payload, max_gap);
+
     // Spawn
     let group_health = health.group(plc_id, pg_id, plc_name, period_ms);
-    let handle = spawn_poller(
+    let mut handle = spawn_poller(
         plc_id,
         plc_name.to_string(),
         period_ms,
@@ -61,6 +73,7 @@ pub(crate) fn spawn_one_poller(
         overrun_mode,
         group_health,
     );
+    handle.pdu = pdu_payload;
 
     // Store. Stop any existing poller for this key first: a respawn (e.g. from
     // a config-apply after tag-add) must not leave the previous thread running,
@@ -77,6 +90,60 @@ pub(crate) fn spawn_one_poller(
         plc_name, pg_id, period_ms
     );
     Ok(true)
+}
+
+/// The pollers the database asks for: every (plc, poll group) with at least
+/// one enabled, non-bad tag in an enabled metric set, on a PLC with an active
+/// dataset. A dataset started for named sets (`dataset_metric_set`) asks only
+/// for those sets' groups, as `collection-start --sets` started them. Rows are
+/// `(plc_id, plc_name, poll_group_id, period_ms)`.
+pub(crate) fn desired_pollers(
+    conn: &Connection,
+) -> Result<Vec<(i64, String, i64, u64)>, anyhow::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT d.plc_id, p.name, pg.id, pg.period_ms
+         FROM dataset d
+         JOIN plc p              ON p.id = d.plc_id
+         JOIN tag t             ON t.plc_id = d.plc_id
+         JOIN poll_group pg     ON pg.id = t.poll_group_id
+         JOIN metric_set_tag mst ON mst.tag_id = t.id
+         JOIN metric_set ms     ON ms.id = mst.metric_set_id
+         WHERE d.state = 'active'
+           AND t.enabled = 1
+           AND t.bad = 0
+           AND ms.enabled = 1
+           AND (NOT EXISTS (SELECT 1 FROM dataset_metric_set dms WHERE dms.dataset_id = d.id)
+                OR ms.id IN (SELECT dms.metric_set_id FROM dataset_metric_set dms
+                             WHERE dms.dataset_id = d.id))
+         ORDER BY d.plc_id, pg.id",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, u64>(3)?,
+            ))
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(rows)
+}
+
+/// Sorted ids of the tags a poller for this (plc, poll group) would read now.
+pub(crate) fn active_tag_ids(
+    conn: &Connection,
+    plc_id: i64,
+    pg_id: i64,
+) -> Result<Vec<i64>, anyhow::Error> {
+    let mut ids: Vec<i64> = load_active_tags(conn, plc_id, pg_id)?
+        .iter()
+        .map(|t| t.id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
 }
 
 /// Load enabled, non-bad tags for a PLC + poll group from enabled metric sets.

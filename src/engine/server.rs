@@ -306,35 +306,15 @@ impl Server {
         // Resume pollers for any active datasets (survive server restart).
         {
             let conn = self.db.lock();
-            let mut stmt = conn.prepare(
-                "SELECT DISTINCT d.plc_id, p.name, pg.id, pg.period_ms
-                 FROM dataset d
-                 JOIN plc p              ON p.id = d.plc_id
-                 JOIN tag t             ON t.plc_id = d.plc_id
-                 JOIN poll_group pg     ON pg.id = t.poll_group_id
-                 JOIN metric_set_tag mst ON mst.tag_id = t.id
-                 JOIN metric_set ms     ON ms.id = mst.metric_set_id
-                 WHERE d.state = 'active'
-                   AND t.enabled = 1
-                   AND t.bad = 0
-                   AND ms.enabled = 1
-                 ORDER BY d.plc_id, pg.id",
-            )?;
-            let rows: Vec<(i64, String, i64, u64)> = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, u64>(3)?,
-                    ))
-                })?
-                .filter_map(|r| r.ok())
-                .collect();
-            drop(stmt);
+            let rows = crate::engine::workers::spawn::desired_pollers(&conn)?;
 
             let count = rows.len();
             for (plc_id, plc_name, pg_id, period_ms) in &rows {
+                // The apply worker, already running, may have started it for
+                // an apply that was due at startup.
+                if self.pollers.lock().contains_key(&(*plc_id, *pg_id)) {
+                    continue;
+                }
                 if let Err(e) = crate::engine::workers::spawn::spawn_one_poller(
                     &self.plcs,
                     &self.pollers,
@@ -452,6 +432,7 @@ impl Server {
             tick += 1;
 
             self.supervise_pollers(&sample_tx, tick, &mut respawn_after, &mut respawn_fails);
+            self.replan_on_pdu_change();
 
             // Refresh the cached row counts every 5 minutes. `/status` reports
             // them with an `as_of_ts` rather than counting 12.7M rows per
@@ -567,6 +548,61 @@ impl Server {
     /// what the operator asked for, `GroupHealth::alive` is whether a thread is
     /// still there to honor it. A stopped poller has both false and is left
     /// alone.
+    /// Queue a plan rebuild for each PLC whose connection negotiated another
+    /// PDU length than its running plans were built for: a PLC offline at
+    /// startup is planned with the 240 default, and a reconnect may land on a
+    /// CPU with another size. A plan built for a larger PDU than the link
+    /// carries fails every cycle.
+    fn replan_on_pdu_change(&self) {
+        let changed: Vec<(i64, usize, usize)> = {
+            let plcs = self.plcs.lock();
+            let pollers = self.pollers.lock();
+            let mut seen = std::collections::BTreeMap::new();
+            for (&(plc_id, _), h) in pollers.iter() {
+                if let Some(live) = plcs.get(&plc_id).and_then(|c| c.negotiated_pdu()) {
+                    if live != h.pdu {
+                        seen.entry(plc_id).or_insert((h.pdu, live));
+                    }
+                }
+            }
+            seen.into_iter()
+                .map(|(id, (old, new))| (id, old, new))
+                .collect()
+        };
+        if changed.is_empty() {
+            return;
+        }
+        let conn = self.db.lock();
+        for (plc_id, old, new) in changed {
+            let pending: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM config_apply
+                     WHERE state IN ('pending', 'applying') AND scope = 'plc' AND plc_id = ?1",
+                    rusqlite::params![plc_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                > 0;
+            if pending {
+                continue;
+            }
+            info!("PLC {plc_id}: PDU length {old} -> {new}; rebuilding its read plans");
+            if let Err(e) = db::config_apply::schedule(
+                &conn,
+                ApplyScope::Plc,
+                Some(plc_id),
+                None,
+                None,
+                None,
+                "pdu_changed",
+                0,
+                None,
+            ) {
+                error!("PLC {plc_id}: scheduling the replan failed: {e}");
+            }
+        }
+    }
+
     fn supervise_pollers(
         &self,
         sample_tx: &mpsc::Sender<SampleBatch>,

@@ -936,6 +936,9 @@ pub fn execute(ctx: &ExecCtx, op: Op) -> anyhow::Result<OpOutput> {
                 )?;
                 added += n;
             }
+            if added > 0 {
+                schedule_set_apply(conn, plc_id, Some(set_id), "metric_set_tags_added")?;
+            }
             let requested = tag_ids.len();
             Ok(OpOutput::ok_data(
                 format!(
@@ -956,11 +959,11 @@ pub fn execute(ctx: &ExecCtx, op: Op) -> anyhow::Result<OpOutput> {
             tag,
             from_sql,
         } => {
-            let set_id: i64 = conn
+            let (set_id, plc_id): (i64, i64) = conn
                 .query_row(
-                    "SELECT id FROM metric_set WHERE name = ?1",
+                    "SELECT id, plc_id FROM metric_set WHERE name = ?1",
                     rusqlite::params![set_name],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .map_err(|_| {
                     coded(
@@ -978,7 +981,10 @@ pub fn execute(ctx: &ExecCtx, op: Op) -> anyhow::Result<OpOutput> {
                         "DELETE FROM metric_set_tag WHERE metric_set_id = ?1 AND tag_id = ?2",
                         rusqlite::params![set_id, tag_id],
                     )?;
-                    count += 1;
+                    count += conn.changes();
+                }
+                if count > 0 {
+                    schedule_set_apply(conn, plc_id, Some(set_id), "metric_set_tags_removed")?;
                 }
                 Ok(OpOutput::ok_data(
                     format!("removed={count} tags from set '{set_name}'"),
@@ -995,6 +1001,9 @@ pub fn execute(ctx: &ExecCtx, op: Op) -> anyhow::Result<OpOutput> {
                         "DELETE FROM metric_set_tag WHERE metric_set_id = ?1 AND tag_id IN (SELECT id FROM tag WHERE name = ?2)",
                         rusqlite::params![set_id, tag_str],
                     )?;
+                }
+                if conn.changes() > 0 {
+                    schedule_set_apply(conn, plc_id, Some(set_id), "metric_set_tags_removed")?;
                 }
                 Ok(OpOutput::ok_data(
                     format!("tag removed from set '{set_name}'"),
@@ -1020,22 +1029,12 @@ pub fn execute(ctx: &ExecCtx, op: Op) -> anyhow::Result<OpOutput> {
                     format!("metric set '{set_name}' not found"),
                 ));
             }
-            let set_id: i64 = conn.query_row(
-                "SELECT id FROM metric_set WHERE name = ?1",
+            let (set_id, plc_id): (i64, i64) = conn.query_row(
+                "SELECT id, plc_id FROM metric_set WHERE name = ?1",
                 rusqlite::params![set_name],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            db::config_apply::schedule(
-                conn,
-                ApplyScope::MetricSet,
-                None,
-                None,
-                Some(set_id),
-                None,
-                "metric_set_enabled",
-                db::config_apply::PLAN_COOLDOWN_MS,
-                None,
-            )?;
+            schedule_set_apply(conn, plc_id, Some(set_id), "metric_set_enabled")?;
             Ok(OpOutput::ok_data(
                 format!("set={set_name} enabled=1 apply_state=pending"),
                 serde_json::json!({"set": set_name, "enabled": 1, "apply_state": "pending"}),
@@ -1054,22 +1053,12 @@ pub fn execute(ctx: &ExecCtx, op: Op) -> anyhow::Result<OpOutput> {
                     format!("metric set '{set_name}' not found"),
                 ));
             }
-            let set_id: i64 = conn.query_row(
-                "SELECT id FROM metric_set WHERE name = ?1",
+            let (set_id, plc_id): (i64, i64) = conn.query_row(
+                "SELECT id, plc_id FROM metric_set WHERE name = ?1",
                 rusqlite::params![set_name],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            db::config_apply::schedule(
-                conn,
-                ApplyScope::MetricSet,
-                None,
-                None,
-                Some(set_id),
-                None,
-                "metric_set_disabled",
-                db::config_apply::PLAN_COOLDOWN_MS,
-                None,
-            )?;
+            schedule_set_apply(conn, plc_id, Some(set_id), "metric_set_disabled")?;
             Ok(OpOutput::ok_data(
                 format!("set={set_name} enabled=0 apply_state=pending"),
                 serde_json::json!({"set": set_name, "enabled": 0, "apply_state": "pending"}),
@@ -1077,12 +1066,12 @@ pub fn execute(ctx: &ExecCtx, op: Op) -> anyhow::Result<OpOutput> {
         }
 
         Op::SetDelete { set_name } => {
-            let set_id: i64 = match conn.query_row(
-                "SELECT id FROM metric_set WHERE name = ?1",
+            let (set_id, plc_id): (i64, i64) = match conn.query_row(
+                "SELECT id, plc_id FROM metric_set WHERE name = ?1",
                 rusqlite::params![set_name],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             ) {
-                Ok(id) => id,
+                Ok(ids) => ids,
                 Err(_) => {
                     return Ok(OpOutput::fail(
                         ErrorCode::NotFound,
@@ -1106,6 +1095,8 @@ pub fn execute(ctx: &ExecCtx, op: Op) -> anyhow::Result<OpOutput> {
                 "DELETE FROM metric_set WHERE id = ?1",
                 rusqlite::params![set_id],
             )?;
+            // The set row is gone, so the apply names only its PLC.
+            schedule_set_apply(conn, plc_id, None, "metric_set_deleted")?;
             Ok(OpOutput::ok_data(
                 format!("deleted metric set '{set_name}'"),
                 serde_json::json!({"set": set_name, "deleted": true}),
@@ -1332,6 +1323,28 @@ pub fn execute(ctx: &ExecCtx, op: Op) -> anyhow::Result<OpOutput> {
         // ---- not yet migrated ---------------------------------------------
         other => anyhow::bail!("op not yet migrated to unified core: {}", other.action()),
     }
+}
+
+/// Queue a plan rebuild after a metric set's membership or state changed.
+/// Which pollers that touches is worked out by the apply worker.
+fn schedule_set_apply(
+    conn: &Connection,
+    plc_id: i64,
+    set_id: Option<i64>,
+    reason: &str,
+) -> Result<(), anyhow::Error> {
+    db::config_apply::schedule(
+        conn,
+        ApplyScope::MetricSet,
+        Some(plc_id),
+        None,
+        set_id,
+        None,
+        reason,
+        db::config_apply::PLAN_COOLDOWN_MS,
+        None,
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

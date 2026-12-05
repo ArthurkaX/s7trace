@@ -49,12 +49,15 @@ pub struct ServerConfig {
 
 /// The main s7trace server. Orchestrates all workers and pollers.
 pub struct Server {
+    /// The control connection: commands, config applies, the supervisor and
+    /// the control window share it, so whatever starts or stops pollers
+    /// does so one at a time. The sample-writer is not among them.
     db: Arc<Mutex<Connection>>,
-    /// Database path, kept so the HTTP API and the command and apply workers
-    /// can open their *own* connections instead of sharing the writer's
-    /// mutex. Under WAL they then read concurrently with the sample-writer,
-    /// and only their writes take turns with it. A shared mutex held the
-    /// writer back for as long as a command waited on a PLC.
+    /// Database path, kept so the sample-writer, the HTTP API and retention
+    /// can open their *own* connections. Under WAL they then read
+    /// concurrently with the others, and only their writes take turns. The
+    /// writer once shared the control mutex and fell behind for as long as a
+    /// command waited on a PLC.
     db_path: String,
     snapshot: Arc<Snapshot>,
     /// Liveness and runtime metrics for the collector, shared with the HTTP
@@ -269,16 +272,18 @@ impl Server {
         // Channel for poller samples
         let (sample_tx, sample_rx) = mpsc::channel::<SampleBatch>();
 
-        // The other workers write on their own connections now, and one of
-        // them may hold the write lock for long (deleting a tag's history).
-        // The writer waits for it rather than dropping a batch after the
-        // default 5 s; the backlog shows as writer lag in `/status`.
-        self.db
-            .lock()
-            .execute_batch("PRAGMA busy_timeout = 60000")?;
+        // The writer and the control connection write in turns, and a
+        // command may hold the write lock for long (deleting a tag's
+        // history). Both wait for it rather than failing after the default
+        // 5 s; the writer also retries a batch that still found it busy.
+        // A backlog shows as writer lag in `/status`.
+        const BUSY_TIMEOUT: &str = "PRAGMA busy_timeout = 60000";
+        self.db.lock().execute_batch(BUSY_TIMEOUT)?;
+        let writer_conn = db::schema::open(&self.db_path)?;
+        writer_conn.execute_batch(BUSY_TIMEOUT)?;
 
         // Start sample writer thread (with snapshot for live value updates)
-        let db_writer = self.db.clone();
+        let db_writer = Arc::new(Mutex::new(writer_conn));
         let running_writer = self.running.clone();
         let snapshot_writer = self.snapshot.clone();
         let health_writer = self.health.clone();
@@ -295,7 +300,7 @@ impl Server {
             })?;
 
         // Start command worker thread (with shared registries)
-        let db_cmd = Arc::new(Mutex::new(db::schema::open(&self.db_path)?));
+        let db_cmd = self.db.clone();
         let running_cmd = self.running.clone();
         let snapshot_cmd = self.snapshot.clone();
         let plcs_cmd = self.plcs.clone();
@@ -321,7 +326,7 @@ impl Server {
             })?;
 
         // Start config apply worker thread (now with registries for plan rebuild)
-        let db_apply = Arc::new(Mutex::new(db::schema::open(&self.db_path)?));
+        let db_apply = self.db.clone();
         let running_apply = self.running.clone();
         let plcs_apply = self.plcs.clone();
         let pollers_apply = self.pollers.clone();
@@ -419,9 +424,9 @@ impl Server {
         info!("all workers started, monitoring...");
 
         // Separate connection for the row counts below. They are full table
-        // scans; running them on the writer's connection would hold its mutex
-        // for seconds at a time, which is the very stall this is meant to keep
-        // out of `/status`. Under WAL a second connection reads concurrently.
+        // scans; running them on the control connection would hold its mutex
+        // for seconds at a time and stall commands behind them. Under WAL a
+        // second connection reads concurrently.
         let totals_conn = db::schema::open(&self.db_path)
             .map_err(|e| {
                 error!("monitor: opening totals connection: {e}");

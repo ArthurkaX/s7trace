@@ -437,7 +437,19 @@ fn writer_loop(
                 let asked = Instant::now();
                 let conn = db.lock();
                 let locked = Instant::now();
-                if let Err(e) = write_samples(&conn, spans, &batch) {
+                let mut result = write_samples(&conn, spans, &batch);
+                // Busy means another connection held the write lock past
+                // the busy timeout (a long delete); the batch rolled back
+                // whole, so it is tried again rather than dropped.
+                while result.as_ref().is_err_and(is_busy) && running.load(Ordering::Relaxed) {
+                    warn!(
+                        "sample-writer: the database stayed locked by another connection; \
+                         retrying the batch"
+                    );
+                    std::thread::sleep(Duration::from_millis(100));
+                    result = write_samples(&conn, spans, &batch);
+                }
+                if let Err(e) = result {
                     error!("sample-writer: write error: {e}");
                 }
                 slow.note(locked - asked, locked.elapsed(), ci.finished_ts);
@@ -466,6 +478,13 @@ fn writer_loop(
         }
     }
     WriterExit::Stopped
+}
+
+/// Whether a write failed only because another connection held the lock.
+fn is_busy(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        == Some(rusqlite::ErrorCode::DatabaseBusy)
 }
 
 /// Batches that took longer than [`SLOW_BATCH`] to write, reported at most
@@ -585,5 +604,27 @@ mod tests {
         assert_ne!(again, a);
         assert_eq!(spans.id_for(&conn, (1, 1, 5999, 0, 200)).unwrap(), again);
         assert_eq!(count(), 2);
+    }
+
+    #[test]
+    fn a_write_blocked_by_another_connection_counts_as_busy() {
+        let dir = std::env::temp_dir().join(format!("s7trace-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db");
+        let path = path.to_str().unwrap();
+        let holder = crate::db::schema::open(path).unwrap();
+        let writer = crate::db::schema::open(path).unwrap();
+        writer.execute_batch("PRAGMA busy_timeout = 10").unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let blocked: anyhow::Error = writer
+            .execute("DELETE FROM plc", [])
+            .map_err(anyhow::Error::from)
+            .unwrap_err();
+        assert!(is_busy(&blocked), "{blocked}");
+        assert!(!is_busy(&anyhow::anyhow!("no such table")));
+
+        drop((holder, writer));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

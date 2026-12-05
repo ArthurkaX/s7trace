@@ -19,6 +19,60 @@ pub(crate) fn handle_sql(
     limit: u64,
     timeout_ms: u64,
 ) -> Result<ExitCode> {
+    let r = run_sql(conn, cli, query, limit, timeout_ms)?;
+    print_sql_result(cli, &r.cols, &r.rows, r.truncated, r.limit, limit, fmt);
+    Ok(ExitCode::Ok)
+}
+
+/// The tables and views of a database, or the columns of one.
+const SCHEMA_TABLES: &str = "SELECT type, name FROM sqlite_master \
+     WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name";
+
+/// `schema [TABLE]`: read through `sql`, so it works the same against a
+/// server and a local file.
+pub(crate) fn handle_schema(
+    conn: &Connection,
+    cli: &Cli,
+    table: Option<&str>,
+    fmt: Format,
+) -> Result<ExitCode> {
+    const LIMIT: u64 = 10_000;
+    const TIMEOUT_MS: u64 = 5_000;
+    let query = match table {
+        None => SCHEMA_TABLES.to_string(),
+        Some(t) => format!(
+            "SELECT name, type, \"notnull\" AS not_null, dflt_value AS default_value, pk \
+             FROM pragma_table_info('{}') ORDER BY cid",
+            t.replace('\'', "''")
+        ),
+    };
+    let r = run_sql(conn, cli, &query, LIMIT, TIMEOUT_MS)?;
+    if let (Some(t), true) = (table, r.rows.is_empty()) {
+        return Err(fail(
+            ErrorCode::NotFound,
+            format!("no table or view '{t}'; `schema` without a name lists them"),
+        ));
+    }
+    print_sql_result(cli, &r.cols, &r.rows, r.truncated, r.limit, LIMIT, fmt);
+    Ok(ExitCode::Ok)
+}
+
+/// A query's result and the row cap that was applied to it.
+struct SqlResult {
+    cols: Vec<String>,
+    rows: Vec<serde_json::Value>,
+    truncated: bool,
+    limit: u64,
+}
+
+/// Run a read-only query on the server, or on the local file without one.
+fn run_sql(
+    conn: &Connection,
+    cli: &Cli,
+    query: &str,
+    limit: u64,
+    timeout_ms: u64,
+) -> Result<SqlResult> {
     // Ensure read-only: reject anything that isn't a SELECT or WITH.
     // Remote mode uses the private HTTP transport, but the user interface
     // remains this CLI command.
@@ -61,10 +115,12 @@ pub(crate) fn handle_sql(
         let rows = v["rows"].as_array().cloned().unwrap_or_default();
         // The server reports the row cap it actually applied (it may lower
         // ours); an older server does not, so fall back to the requested one.
-        let applied_limit = v["limit"].as_u64().unwrap_or(limit);
-        let truncated = v["truncated"].as_bool().unwrap_or(false);
-        print_sql_result(cli, &columns, &rows, truncated, applied_limit, limit, fmt);
-        return Ok(ExitCode::Ok);
+        return Ok(SqlResult {
+            cols: columns,
+            rows,
+            truncated: v["truncated"].as_bool().unwrap_or(false),
+            limit: v["limit"].as_u64().unwrap_or(limit),
+        });
     }
 
     let trimmed = query.trim().to_uppercase();
@@ -80,8 +136,12 @@ pub(crate) fn handle_sql(
 
     let (cols, rows, truncated) = query_local(conn, query, limit)
         .map_err(|e| fail(ErrorCode::SqlError, format!("sql error: {e}")))?;
-    print_sql_result(cli, &cols, &rows, truncated, limit, limit, fmt);
-    Ok(ExitCode::Ok)
+    Ok(SqlResult {
+        cols,
+        rows,
+        truncated,
+        limit,
+    })
 }
 
 /// Run a read-only query against the local database, keeping at most `limit`

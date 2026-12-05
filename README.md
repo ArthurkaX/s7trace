@@ -294,10 +294,11 @@ of dumping the entire time-series into its context. A server answers at most
 10000 rows whatever `--limit` says; a cut result says so (`truncated` in JSON,
 a note on stderr otherwise).
 
-The schema can be read through `sql` too:
+`schema` lists the tables and views, and `schema TABLE` the columns of one.
+Both are plain read-only queries, so `sql` can do the same:
 
 ```sh
-s7trace -r 127.0.0.1 sql "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
+s7trace -r 127.0.0.1 schema poll_cycle
 s7trace -r 127.0.0.1 sql "SELECT name, type FROM pragma_table_info('poll_cycle')"
 ```
 

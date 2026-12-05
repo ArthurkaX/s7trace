@@ -25,7 +25,7 @@ use clap::{Parser, Subcommand};
         config    plc-add  poll-group-add  tag-add  tag-import  tag-update  tag-disable\n  \
         sets      set-create  set-add-tag  set-remove-tag  set-enable  set-disable  set-list  set-show\n  \
         collect   collection-start  collection-stop\n  \
-        inspect   status  read  read-raw  sql  command-list  command-result  command-wait\n  \
+        inspect   status  read  read-raw  sql  schema  command-list  command-result  command-wait\n  \
         history   history-clean  history-policy  history-delete-dataset  history-vacuum\n  \
         admin     server  admin-sql  tag-revalidate\n\
         \n\
@@ -147,6 +147,17 @@ pub enum Command {
         /// query that runs past the deadline is interrupted, not queued.
         #[arg(long = "timeout-ms", default_value_t = 5000)]
         timeout_ms: u64,
+    },
+
+    /// List the tables and views, or the columns of one. Read through `sql`,
+    /// so it works with `-r` and on a local file alike.
+    Schema {
+        /// Table or view to describe; lists them all when omitted.
+        table: Option<String>,
+
+        /// Output format.
+        #[arg(long = "format", value_enum, default_value_t = Format::Text)]
+        format: Format,
     },
 
     /// Export the samples of one or more tags over a time range, as JSON Lines

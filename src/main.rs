@@ -152,6 +152,7 @@ fn machine_errors(cli: &Cli) -> bool {
     };
     let json_format = match cmd {
         Command::Sql { format, .. }
+        | Command::Schema { format, .. }
         | Command::CommandList { format, .. }
         | Command::CommandResult { format, .. }
         | Command::Status { format } => *format != Format::Text,
@@ -240,6 +241,7 @@ fn supports_remote(cmd: &Command) -> bool {
     matches!(
         cmd,
         Command::Sql { .. }
+            | Command::Schema { .. }
             | Command::SampleExport { .. }
             | Command::CommandList { .. }
             | Command::CommandWait { .. }
@@ -275,6 +277,7 @@ fn supports_remote(cmd: &Command) -> bool {
 fn command_name(cmd: &Command) -> &'static str {
     match cmd {
         Command::Sql { .. } => "sql",
+        Command::Schema { .. } => "schema",
         Command::SampleExport { .. } => "sample-export",
         Command::AdminSql { .. } => "admin-sql",
         Command::CommandList { .. } => "command-list",
@@ -356,6 +359,9 @@ fn dispatch(cli: &Cli, conn: &Connection) -> Result<ExitCode> {
             limit,
             timeout_ms,
         } => crate::handlers::sql::handle_sql(conn, cli, query, *fmt, *limit, *timeout_ms),
+        Command::Schema { table, format } => {
+            crate::handlers::sql::handle_schema(conn, cli, table.as_deref(), *format)
+        }
         Command::SampleExport {
             tags,
             plc,

@@ -250,6 +250,7 @@ fn supports_remote(cmd: &Command) -> bool {
             | Command::TagAdd { .. }
             | Command::TagUpdate { .. }
             | Command::TagDisable { .. }
+            | Command::TagRename { .. }
             | Command::TagDelete { .. }
             | Command::TagEnable { .. }
             | Command::TagRevalidate { .. }
@@ -287,6 +288,7 @@ fn command_name(cmd: &Command) -> &'static str {
         Command::TagAdd { .. } => "tag-add",
         Command::TagUpdate { .. } => "tag-update",
         Command::TagDisable { .. } => "tag-disable",
+        Command::TagRename { .. } => "tag-rename",
         Command::TagDelete { .. } => "tag-delete",
         Command::TagEnable { .. } => "tag-enable",
         Command::TagRevalidate { .. } => "tag-revalidate",
@@ -458,6 +460,21 @@ fn dispatch(cli: &Cli, conn: &Connection) -> Result<ExitCode> {
                 tag_id: *tag_id,
                 plc: plc.clone(),
                 name: name.clone(),
+            },
+        ),
+        Command::TagRename {
+            tag_id,
+            plc,
+            name,
+            to,
+        } => run_op(
+            cli,
+            conn,
+            engine::ops::Op::TagRename {
+                tag_id: *tag_id,
+                plc: plc.clone(),
+                name: name.clone(),
+                to: to.clone(),
             },
         ),
         Command::TagDelete { tag_id, plc, name } => run_op(

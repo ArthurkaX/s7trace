@@ -39,6 +39,7 @@ pub const MIGRATED_ACTIONS: &[&str] = &[
     "tag_add_full",
     "tag_update",
     "tag_disable",
+    "tag_rename",
     "tag_delete",
     "tag_enable",
     "tag_revalidate",
@@ -85,6 +86,12 @@ pub enum Op {
         tag_id: Option<i64>,
         plc: Option<String>,
         name: Option<String>,
+    },
+    TagRename {
+        tag_id: Option<i64>,
+        plc: Option<String>,
+        name: Option<String>,
+        to: String,
     },
     TagDelete {
         tag_id: Option<i64>,
@@ -221,6 +228,7 @@ impl Op {
             Op::TagAddFull { .. } => "tag_add_full",
             Op::TagUpdate { .. } => "tag_update",
             Op::TagDisable { .. } => "tag_disable",
+            Op::TagRename { .. } => "tag_rename",
             Op::TagDelete { .. } => "tag_delete",
             Op::TagEnable { .. } => "tag_enable",
             Op::TagRevalidate { .. } => "tag_revalidate",
@@ -637,6 +645,47 @@ pub fn execute(ctx: &ExecCtx, op: Op) -> anyhow::Result<OpOutput> {
                 format!("tag_id={tag_id} enabled=0 apply_state=pending"),
                 serde_json::json!({"tag_id": tag_id, "enabled": 0, "apply_state": "pending"}),
             ))
+        }
+
+        Op::TagRename {
+            tag_id,
+            plc,
+            name,
+            to,
+        } => {
+            let to = to.trim();
+            if to.is_empty() {
+                return Ok(OpOutput::fail(
+                    ErrorCode::InvalidArgument,
+                    "the new tag name is empty",
+                ));
+            }
+            let tag_id = resolve_tag_id(conn, tag_id, plc.as_deref(), name.as_deref())?;
+            // History, sets and polling refer to the tag by id, so they
+            // follow it; only the name changes.
+            let renamed = conn.execute(
+                "UPDATE tag SET name = ?1, updated_ts = ?2 WHERE id = ?3",
+                rusqlite::params![to, now_us(), tag_id],
+            );
+            match renamed {
+                Ok(0) => Ok(OpOutput::fail(
+                    ErrorCode::NotFound,
+                    format!("tag {tag_id}: not found"),
+                )),
+                Ok(_) => Ok(OpOutput::ok_data(
+                    format!("tag_id={tag_id} name={to}"),
+                    serde_json::json!({"tag_id": tag_id, "name": to}),
+                )),
+                Err(e)
+                    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) =>
+                {
+                    Ok(OpOutput::fail(
+                        ErrorCode::Conflict,
+                        format!("the PLC already has a tag named '{to}'"),
+                    ))
+                }
+                Err(e) => Err(e.into()),
+            }
         }
 
         Op::TagDelete { tag_id, plc, name } => {
@@ -1452,6 +1501,54 @@ mod tests {
             })
             .unwrap();
         assert!(id > 0);
+    }
+
+    #[test]
+    fn op_tag_rename_keeps_the_id_and_refuses_a_taken_name() {
+        let conn = mem();
+        seed_tag(&conn, 1);
+        conn.execute(
+            "INSERT INTO tag (plc_id,name,address,data_type,poll_group_id,db_num,byte_offset,byte_size,enabled,created_ts,updated_ts)
+             VALUES (1,'other','DB1.DBW2','i16',1,1,2,2,1,1000000,1000000)",
+            [],
+        )
+        .unwrap();
+        let rename = |name: &str, to: &str| {
+            run(
+                &conn,
+                Op::TagRename {
+                    tag_id: None,
+                    plc: Some("plc1".into()),
+                    name: Some(name.into()),
+                    to: to.into(),
+                },
+            )
+            .unwrap()
+        };
+
+        assert!(rename("mytag", " motor.speed ").ok);
+        let id: i64 = conn
+            .query_row("SELECT id FROM tag WHERE name = 'motor.speed'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(id, 1);
+
+        let taken = rename("motor.speed", "other");
+        assert!(!taken.ok);
+        assert_eq!(taken.code, Some(ErrorCode::Conflict));
+        assert!(!rename("motor.speed", "  ").ok);
+        let missing = run(
+            &conn,
+            Op::TagRename {
+                tag_id: Some(999),
+                plc: None,
+                name: None,
+                to: "x".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(missing.code, Some(ErrorCode::NotFound));
     }
 
     #[test]

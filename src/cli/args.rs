@@ -22,7 +22,7 @@ use clap::{Parser, Subcommand};
         Full URL also accepted (e.g. `-r http://host:7707`).\n\
         \n\
         COMMAND GROUPS:\n  \
-        config    plc-add  poll-group-add  tag-add  tag-import  tag-update  tag-disable\n  \
+        config    plc-add  poll-group-add  tag-add  tag-import  tag-update  tag-rename  tag-disable\n  \
         sets      set-create  set-add-tag  set-remove-tag  set-enable  set-disable  set-list  set-show\n  \
         collect   collection-start  collection-stop\n  \
         inspect   status  read  read-raw  sql  schema  command-list  command-result  command-wait\n  \
@@ -331,6 +331,26 @@ pub enum Command {
         /// Tag name (alternative to --id, requires --plc).
         #[arg(long = "name")]
         name: Option<String>,
+    },
+
+    /// Rename a tag. Its history, sets and polling follow it: they refer to
+    /// the tag by id. Routed to the server with `-r`.
+    TagRename {
+        /// Tag ID to rename.
+        #[arg(long = "id")]
+        tag_id: Option<i64>,
+
+        /// PLC name (alternative to --id).
+        #[arg(long = "plc")]
+        plc: Option<String>,
+
+        /// Current tag name (alternative to --id, requires --plc).
+        #[arg(long = "name")]
+        name: Option<String>,
+
+        /// New tag name, unique on the PLC.
+        #[arg(long = "to")]
+        to: String,
     },
 
     /// Delete a tag entirely (removes the row and its samples/rollups/events;

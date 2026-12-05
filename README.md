@@ -271,6 +271,9 @@ poll long show, at the cost of a row per tag per cycle. Set it per tag with
 `tag-add`, `tag-import` or `tag-update`. No hook sees a pulse shorter than the
 poll period: latch or count it in the PLC, or poll the tag in a faster group.
 
+`tag-rename --plc P --name OLD --to NEW` (or `--id N --to NEW`) renames a tag.
+Its samples, sets and polling refer to it by id, so they follow it.
+
 ### Query the recorded evidence
 
 Query a running remote server:

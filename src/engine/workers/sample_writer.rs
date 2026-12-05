@@ -25,8 +25,10 @@ const SLOW_REPORT_EVERY: Duration = Duration::from_secs(60);
 ///
 /// A row per cycle grew the table to tens of millions of rows in the field,
 /// all copies of a handful of layouts. Keyed by (PLC, poll group, DB, offset,
-/// length); the row id is checked before reuse, since retention deletes a
-/// span once no sample refers to it.
+/// length); the row is checked before reuse, since retention deletes a span
+/// once no sample refers to it. The check covers the whole layout, not just
+/// the id: SQLite hands a deleted top id out again, and an id cached by a
+/// batch that rolled back may never have been written.
 #[derive(Default)]
 pub(crate) struct SpanIds(HashMap<(i64, i64, i64, i64, i64), i64>);
 
@@ -36,15 +38,26 @@ impl SpanIds {
         conn: &Connection,
         key: (i64, i64, i64, i64, i64),
     ) -> rusqlite::Result<i64> {
+        let (plc_id, poll_group_id, db_num, byte_offset, byte_len) = key;
         if let Some(&id) = self.0.get(&key) {
             let exists = conn
-                .prepare_cached("SELECT 1 FROM read_span WHERE id = ?1")?
-                .exists([id])?;
+                .prepare_cached(
+                    "SELECT 1 FROM read_span WHERE id = ?1 AND plc_id = ?2
+                     AND poll_group_id = ?3 AND db_num = ?4 AND byte_offset = ?5
+                     AND byte_len = ?6",
+                )?
+                .exists(rusqlite::params![
+                    id,
+                    plc_id,
+                    poll_group_id,
+                    db_num,
+                    byte_offset,
+                    byte_len
+                ])?;
             if exists {
                 return Ok(id);
             }
         }
-        let (plc_id, poll_group_id, db_num, byte_offset, byte_len) = key;
         conn.prepare_cached(
             "INSERT INTO read_span (plc_id, poll_group_id, db_num, byte_offset, byte_len, active)
              VALUES (?1, ?2, ?3, ?4, ?5, 1)",
@@ -626,5 +639,33 @@ mod tests {
 
         drop((holder, writer));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_span_id_handed_out_again_is_not_taken_for_the_old_layout() {
+        let conn = crate::db::schema::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO plc (id, name, host, rack, slot, enabled) VALUES (1, 'p', 'h', 0, 2, 1);
+             INSERT INTO poll_group (id, name, period_ms, enabled) VALUES (1, 'g', 100, 1);",
+        )
+        .unwrap();
+        let (a, b) = ((1, 1, 5999, 0, 200), (1, 1, 5999, 200, 40));
+        let mut spans = SpanIds::default();
+        let a_id = spans.id_for(&conn, a).unwrap();
+        spans.id_for(&conn, b).unwrap();
+
+        // Retention empties the table; SQLite then gives b the id a had.
+        conn.execute_batch("DELETE FROM read_span").unwrap();
+        assert_eq!(spans.id_for(&conn, b).unwrap(), a_id);
+        let a_again = spans.id_for(&conn, a).unwrap();
+        assert_ne!(a_again, a_id);
+        let layout: (i64, i64) = conn
+            .query_row(
+                "SELECT byte_offset, byte_len FROM read_span WHERE id = ?1",
+                [a_again],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(layout, (0, 200));
     }
 }

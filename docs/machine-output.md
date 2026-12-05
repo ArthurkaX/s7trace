@@ -21,7 +21,7 @@ Success:
 Failure:
 
 ```json
-{"ok":false,"error":{"code":"timeout","message":"command 42 still running after 30000 ms","retryable":true,"state":"running"},"command_id":42}
+{"ok":false,"error":{"code":"timeout","message":"command 42 still running after 30000 ms and may still run; follow it with `command-wait 42` (`--timeout-ms` to wait longer)","retryable":true,"state":"running"},"command_id":42}
 ```
 
 | Field | Meaning |

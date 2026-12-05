@@ -58,7 +58,8 @@ pub fn wait(
             return Err(CliError::new(
                 ErrorCode::Timeout,
                 format!(
-                    "command {id} still {} after {} ms",
+                    "command {id} still {} after {} ms and may still run; \
+                     follow it with `command-wait {id}` (`--timeout-ms` to wait longer)",
                     st.state_str(),
                     timeout.as_millis()
                 ),
@@ -235,5 +236,6 @@ mod tests {
         assert_eq!(c.code, ErrorCode::Timeout);
         assert_eq!(c.command_id, Some(9));
         assert_eq!(c.state.as_deref(), Some("running"));
+        assert!(c.message.contains("command-wait 9"), "{}", c.message);
     }
 }

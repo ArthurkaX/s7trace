@@ -1238,6 +1238,10 @@ fn retention_sweeps_aged_recorded_history_and_keeps_the_rest_whole() {
     let again =
         s7trace::engine::retention::run_pass(&conn, &running, now, std::time::Duration::ZERO);
     assert_eq!((again.samples, again.cycles, again.spans), (0, 0, 0));
+    let i16_kept = scalar(
+        &conn,
+        "SELECT COUNT(*) FROM sample WHERE tag_id = (SELECT id FROM tag WHERE name = 'i16')",
+    );
     drop(conn);
 
     // The export shows only what is kept, values intact.
@@ -1261,7 +1265,11 @@ fn retention_sweeps_aged_recorded_history_and_keeps_the_rest_whole() {
         .skip(1)
         .map(|l| l.split(',').collect())
         .collect();
-    assert_eq!(rows.len() as i64, kept_after[3].1, "i16 is the 4th tag");
+    assert_eq!(
+        rows.len() as i64,
+        i16_kept,
+        "kept per tag: {kept_after:?}\n{csv}"
+    );
     for f in rows {
         assert!(f[0].parse::<i64>().unwrap() >= now - 7 * DAY_US);
         assert_eq!(f[5], "-12345");

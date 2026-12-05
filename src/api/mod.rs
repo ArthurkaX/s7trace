@@ -237,6 +237,9 @@ fn route(
     query: &[(String, String)],
     body: &[u8],
 ) -> Response {
+    if let Some(step) = state.health.as_ref().and_then(|h| h.startup_step()) {
+        return Response::err(503, &format!("server starting: {step}"));
+    }
     // Strip /v1 prefix if present
     let p = path.strip_prefix("/v1").unwrap_or(path);
     let db = &state.db;
@@ -667,6 +670,29 @@ mod tests {
         // Totals come from the cached snapshot, not from a COUNT(*) scan.
         assert_eq!(v["metrics"]["poll_cycles_total"], 12_744_003);
         assert!(v["metrics"]["totals_as_of_ts"].is_i64());
+    }
+
+    /// A starting server answers every request with what it is doing, without
+    /// touching the database, and serves normally once started.
+    #[test]
+    fn a_starting_server_answers_with_its_startup_step() {
+        let health = Arc::new(CollectorHealth::new());
+        health.starting("vacuum 43% reading");
+        let state = ApiState {
+            db: temp_db(),
+            health: Some(health.clone()),
+        };
+        for (method, path) in [("GET", "/v1/status"), ("POST", "/v1/command")] {
+            let resp = route(&state, method, path, &[], b"");
+            assert_eq!(resp.status, 503);
+            assert!(
+                resp.body.contains("server starting: vacuum 43% reading"),
+                "{}",
+                resp.body
+            );
+        }
+        health.started();
+        assert_eq!(route(&state, "GET", "/v1/status", &[], b"").status, 200);
     }
 
     /// Without a collector the database is still the only source, and the

@@ -373,6 +373,9 @@ pub struct CollectorHealth {
     db_samples: AtomicI64,
     db_poll_cycles: AtomicI64,
     db_totals_ts: AtomicI64,
+
+    /// What the server is doing before collection starts; `None` once it has.
+    startup: Mutex<Option<String>>,
 }
 
 impl Default for CollectorHealth {
@@ -392,7 +395,25 @@ impl CollectorHealth {
             db_samples: AtomicI64::new(0),
             db_poll_cycles: AtomicI64::new(0),
             db_totals_ts: AtomicI64::new(0),
+            startup: Mutex::new(None),
         }
+    }
+
+    // -- startup -----------------------------------------------------------
+
+    /// Mark the server as starting, doing `step`. The HTTP API answers every
+    /// request with it until [`Self::started`]: a startup VACUUM holds the
+    /// database for minutes, and a closed port looked like a dead server.
+    pub fn starting(&self, step: impl Into<String>) {
+        *self.startup.lock() = Some(step.into());
+    }
+
+    pub fn started(&self) {
+        *self.startup.lock() = None;
+    }
+
+    pub fn startup_step(&self) -> Option<String> {
+        self.startup.lock().clone()
     }
 
     // -- writer ------------------------------------------------------------

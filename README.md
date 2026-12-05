@@ -361,9 +361,13 @@ tell how the previous run ended.
 
 Deleted rows leave free space inside the file that new samples reuse. When at
 least a quarter of the file is free (and at least 64 MB), the server runs
-`VACUUM` at startup, before collection and the CLI transport start, and the
-file shrinks. This rewrites the whole database: it takes minutes on a large
-file and needs free disk space about the size of the result. If it fails, for
+`VACUUM` at startup, before collection starts, and the file shrinks. This
+rewrites the whole database: it takes minutes on a large file and needs free
+disk space about the size of the result. Every 10 seconds the log shows how far
+it has got and about how long is left; `history-vacuum` prints the same to
+stderr every 5 seconds. Meanwhile the server answers every client with
+`server unavailable: server starting: vacuum 43% reading, … about 5m left`
+(`server_unavailable`, retryable) instead of leaving its port closed. If it fails, for
 example on a full disk, the server logs it and starts on the unchanged
 database. `server --no-startup-vacuum` skips it.
 

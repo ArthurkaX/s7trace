@@ -151,10 +151,42 @@ impl Server {
     pub fn run(&mut self) -> Result<(), anyhow::Error> {
         info!("s7trace server starting");
 
+        // The HTTP API comes up first, on a dedicated connection (see
+        // `db_path`), and answers "starting" until collection runs, so a
+        // client can tell a long startup VACUUM from a dead server. Its
+        // connection is opened here, before the VACUUM takes the database.
+        // Read-mostly, it keeps `/status` responsive while the sample-writer
+        // holds the writer mutex.
+        self.health.starting("preparing collection");
+        if let Some(bind) = self.http_bind.clone() {
+            match db::schema::open(&self.db_path) {
+                Ok(conn) => {
+                    // The API also gets the collector's in-memory health, so
+                    // `/status` can report what this process is actually
+                    // doing instead of re-deriving it from rows the collector
+                    // may have stopped writing.
+                    let health_http = self.health.clone();
+                    std::thread::Builder::new()
+                        .name("http-api".into())
+                        .spawn(move || {
+                            let db_http = Arc::new(Mutex::new(conn));
+                            if let Err(e) = api::serve(db_http, bind, Some(health_http)) {
+                                error!("HTTP API server failed: {e}");
+                            }
+                        })?;
+                }
+                Err(e) => error!("HTTP API: opening read connection at {}: {e}", self.db_path),
+            }
+        }
+
         // Before anything reads or writes: VACUUM needs the database to
         // itself, and nothing is collecting yet to be stalled by it.
         if self.startup_vacuum {
-            crate::engine::retention::vacuum_if_worthwhile(&self.db.lock());
+            let health = &self.health;
+            crate::engine::retention::vacuum_if_worthwhile(&self.db.lock(), |step| {
+                health.starting(step)
+            });
+            self.health.starting("preparing collection");
         }
 
         // Mark the restart in event_marker (and the previous run's end, if it
@@ -337,31 +369,8 @@ impl Server {
             info!("resumed {count} poller(s) for active dataset(s)");
         }
 
-        // Optionally start HTTP API on a dedicated connection (see `db_path`):
-        // the API is read-mostly, so giving it its own WAL connection keeps
-        // `/status` responsive while the sample-writer holds the writer mutex.
-        if let Some(bind) = self.http_bind.clone() {
-            let db_path = self.db_path.clone();
-            // The API also gets the collector's in-memory health, so `/status`
-            // can report what this process is actually doing instead of
-            // re-deriving it from rows the collector may have stopped writing.
-            let health_http = self.health.clone();
-            std::thread::Builder::new()
-                .name("http-api".into())
-                .spawn(move || {
-                    let conn = match db::schema::open(&db_path) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            error!("HTTP API: opening read connection at {db_path}: {e}");
-                            return;
-                        }
-                    };
-                    let db_http = Arc::new(Mutex::new(conn));
-                    if let Err(e) = api::serve(db_http, bind, Some(health_http)) {
-                        error!("HTTP API server failed: {e}");
-                    }
-                })?;
-        }
+        // Collection is up: the API stops answering "starting".
+        self.health.started();
 
         // Optionally open the platform control window (Windows only).
         #[cfg(windows)]

@@ -51,6 +51,10 @@ const BATCH_PAUSE: Duration = Duration::from_millis(100);
 const VACUUM_MIN_FREE_SHARE: f64 = 0.25;
 /// ...and at least this many bytes.
 const VACUUM_MIN_FREE_BYTES: i64 = 64 * 1024 * 1024;
+/// Interval between startup VACUUM progress reports to clients...
+const VACUUM_PROGRESS_EVERY: Duration = Duration::from_secs(2);
+/// ...and every how many reports one goes to the log.
+const VACUUM_LOG_EVERY: u32 = 5;
 
 /// How the sweep is configured, as read from `history_cleanup_policy`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -536,8 +540,9 @@ pub fn run_pass(
 /// Meant for server startup, before collection: VACUUM rewrites the whole file
 /// under an exclusive lock and needs free disk space about the size of the
 /// result. A failure (typically a full disk) is logged and startup continues on
-/// the unchanged database.
-pub fn vacuum_if_worthwhile(conn: &Connection) -> bool {
+/// the unchanged database. `on_step` hears what it is doing, for a starting
+/// server to tell its clients.
+pub fn vacuum_if_worthwhile(conn: &Connection, on_step: impl Fn(String) + Sync) -> bool {
     let pages = |pragma: &str| conn.query_row(pragma, [], |r| r.get::<_, i64>(0));
     let (total, free, page_size) = match (
         pages("PRAGMA page_count"),
@@ -560,13 +565,21 @@ pub fn vacuum_if_worthwhile(conn: &Connection) -> bool {
         );
         return false;
     }
-    info!(
-        "startup vacuum: compacting, {:.0} MB free of {:.0} MB; collection starts when it finishes",
+    let compacting = format!(
+        "vacuum: compacting, {:.0} MB free of {:.0} MB; collection starts when it finishes",
         mb(free),
         mb(total)
     );
+    info!("startup {compacting}");
+    on_step(compacting);
     let started = Instant::now();
-    let result = conn.execute_batch("VACUUM");
+    let reports = std::sync::atomic::AtomicU32::new(0);
+    let result = crate::db::vacuum::vacuum_with_progress(conn, VACUUM_PROGRESS_EVERY, |p| {
+        if (reports.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(VACUUM_LOG_EVERY) {
+            info!("startup vacuum: {p}");
+        }
+        on_step(format!("vacuum {p}; collection starts when it finishes"));
+    });
     // Under WAL the rewritten file passes through the log; truncate it so the
     // space comes back now rather than at some later checkpoint.
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
@@ -1083,7 +1096,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let conn = crate::db::schema::open(path.to_str().unwrap()).unwrap();
         // A fresh database has nothing to reclaim.
-        assert!(!vacuum_if_worthwhile(&conn));
+        assert!(!vacuum_if_worthwhile(&conn, |_| {}));
         conn.execute_batch(
             "CREATE TABLE filler (b BLOB);
              WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 20000)
@@ -1094,7 +1107,7 @@ mod tests {
         .unwrap();
         let pages = |p: &str| conn.query_row(p, [], |r| r.get::<_, i64>(0)).unwrap();
         let before = pages("PRAGMA page_count");
-        assert!(vacuum_if_worthwhile(&conn));
+        assert!(vacuum_if_worthwhile(&conn, |_| {}));
         assert!(pages("PRAGMA page_count") < before / 4);
         assert_eq!(pages("PRAGMA freelist_count"), 0);
         drop(conn);

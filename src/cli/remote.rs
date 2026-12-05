@@ -67,6 +67,10 @@ impl fmt::Display for RemoteError {
             RemoteError::Http { status, message } if (400..500).contains(status) => {
                 f.write_str(message)
             }
+            RemoteError::Http {
+                status: 503,
+                message,
+            } => write!(f, "server unavailable: {message}"),
             RemoteError::Http { status, message } => write!(f, "server error {status}: {message}"),
             RemoteError::Protocol(m) => write!(f, "invalid server response: {m}"),
         }

@@ -14,7 +14,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 parking_lot = "0.12"
 regex = "1"
-rusqlite = { version = "0.34", features = ["bundled"] }
+rusqlite = { version = "0.34", features = ["bundled", "hooks"] }
 # The published crate is patched to the reviewed source copy in vendor/rust7.
 rust7 = "0.1"
 serde = { version = "1", features = ["derive"] }

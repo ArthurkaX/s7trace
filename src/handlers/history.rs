@@ -199,7 +199,9 @@ pub(crate) fn handle_history_vacuum(cli: &Cli, conn: &Connection, force: bool) -
         }
     }
 
-    conn.execute_batch("VACUUM")?;
+    db::vacuum::vacuum_with_progress(conn, std::time::Duration::from_secs(5), |p| {
+        eprintln!("vacuum: {p}")
+    })?;
     output::emit(cli, serde_json::json!({ "vacuumed": true }), None, || {
         println!("success vacuum completed")
     });

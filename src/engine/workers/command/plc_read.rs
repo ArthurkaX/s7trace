@@ -28,7 +28,7 @@ pub(super) fn execute_plc_read(
         .map_err(|_| {
             crate::types::coded(
                 crate::types::ErrorCode::NotFound,
-                format!("PLC '{plc_name}' not found"),
+                crate::db::validation::plc_not_found(conn, plc_name),
             )
         })?;
 

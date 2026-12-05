@@ -70,7 +70,7 @@ pub(crate) fn handle_tag_import(
         .map_err(|_| {
             fail(
                 ErrorCode::NotFound,
-                format!("PLC '{plc}' not found. Create it first with 's7trace plc-add'."),
+                crate::db::validation::plc_not_found(conn, plc),
             )
         })?;
 

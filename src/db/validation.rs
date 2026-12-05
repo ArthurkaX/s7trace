@@ -17,6 +17,36 @@ use crate::types::*;
 use anyhow::Result;
 use rusqlite::Connection;
 
+/// PLCs named in a not-found message before it is cut short.
+const PLC_NAMES_SHOWN: usize = 20;
+
+/// "PLC 'X' not found", with the PLCs there are and, when a name differs
+/// only in case, the one probably meant. Names are compared exactly
+/// elsewhere, so this only points at the right one.
+pub fn plc_not_found(conn: &Connection, name: &str) -> String {
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM plc ORDER BY name")
+        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+        .unwrap_or_default();
+    let mut msg = format!("PLC '{name}' not found");
+    let wanted = name.to_lowercase();
+    if let Some(close) = names.iter().find(|n| n.to_lowercase() == wanted) {
+        msg += &format!("; did you mean '{close}'?");
+    }
+    match names.len() {
+        0 => msg += "; no PLCs yet, add one with plc-add",
+        n if n <= PLC_NAMES_SHOWN => msg += &format!(" (PLCs: {})", names.join(", ")),
+        n => {
+            msg += &format!(
+                " (PLCs: {}, and {} more)",
+                names[..PLC_NAMES_SHOWN].join(", "),
+                n - PLC_NAMES_SHOWN
+            )
+        }
+    }
+    msg
+}
+
 pub fn validate_tag(
     conn: &Connection,
     client: &mut dyn PlcClient,
@@ -156,7 +186,7 @@ pub fn insert_tag(
         .map_err(|_| {
             crate::types::coded(
                 crate::types::ErrorCode::NotFound,
-                format!("PLC '{plc_name}' not found. Create it first."),
+                plc_not_found(conn, plc_name),
             )
         })?;
 
@@ -301,6 +331,25 @@ pub(crate) fn warn_on_questionable_binding(name: &str, address_str: &str, data_t
 mod tests {
     use super::*;
     use crate::plc::snap7::MockPlcClient;
+
+    #[test]
+    fn a_missing_plc_names_those_there_are_and_the_one_meant() {
+        let conn = crate::db::schema::open_memory().unwrap();
+        assert_eq!(
+            plc_not_found(&conn, "line1"),
+            "PLC 'line1' not found; no PLCs yet, add one with plc-add"
+        );
+        conn.execute_batch("INSERT INTO plc (name, host) VALUES ('plc2', 'h'), ('plc1', 'h')")
+            .unwrap();
+        assert_eq!(
+            plc_not_found(&conn, "PLC2"),
+            "PLC 'PLC2' not found; did you mean 'plc2'? (PLCs: plc1, plc2)"
+        );
+        assert_eq!(
+            plc_not_found(&conn, "plc3"),
+            "PLC 'plc3' not found (PLCs: plc1, plc2)"
+        );
+    }
 
     fn insert_tag(conn: &Connection, name: &str, dt: &str, db: i64, off: i64) -> i64 {
         conn.execute(

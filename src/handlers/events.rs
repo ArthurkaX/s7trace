@@ -47,7 +47,7 @@ pub(crate) fn handle_event_add(
             .map_err(|_| {
                 fail(
                     ErrorCode::NotFound,
-                    format!("PLC '{name}' not found. Create it first with 's7trace plc-add'."),
+                    crate::db::validation::plc_not_found(conn, name),
                 )
             })?,
         None => conn

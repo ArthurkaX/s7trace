@@ -22,7 +22,12 @@ pub(crate) fn handle_history_clean(
             rusqlite::params![plc],
             |row| row.get(0),
         )
-        .map_err(|_| fail(ErrorCode::NotFound, format!("PLC '{plc}' not found")))?;
+        .map_err(|_| {
+            fail(
+                ErrorCode::NotFound,
+                crate::db::validation::plc_not_found(conn, plc),
+            )
+        })?;
 
     // Check no active dataset
     let active: i64 = conn.query_row(

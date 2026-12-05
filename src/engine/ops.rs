@@ -830,7 +830,12 @@ pub fn execute(ctx: &ExecCtx, op: Op) -> anyhow::Result<OpOutput> {
                     rusqlite::params![plc],
                     |row| row.get(0),
                 )
-                .map_err(|_| coded(ErrorCode::NotFound, format!("PLC '{plc}' not found")))?;
+                .map_err(|_| {
+                    coded(
+                        ErrorCode::NotFound,
+                        db::validation::plc_not_found(conn, &plc),
+                    )
+                })?;
             let now = now_us();
             conn.execute(
                 "INSERT INTO metric_set (plc_id, name, enabled, description, created_ts, updated_ts)

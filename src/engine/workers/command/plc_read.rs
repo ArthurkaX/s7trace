@@ -153,8 +153,9 @@ pub(super) fn execute_plc_read(
 
             let data = client.read_db(addr.db_num, addr.byte_offset, dt.byte_size())?;
 
-            // Decode
-            let (vi, vf) = crate::codec::decode_value(&data, dt, None);
+            // Decode. A bool is one bit of the byte read; without the bit
+            // from the address it decoded as "byte != 0".
+            let (vi, vf) = crate::codec::decode_value(&data, dt, addr.bit_offset);
 
             // Update snapshot (negative tag_id = ephemeral one-off read)
             snapshot.update(-cmd_id, plc_id, "", address, dt, vi, vf, now_us());

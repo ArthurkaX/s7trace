@@ -407,6 +407,29 @@ fn remote_cli_against_a_live_plc() {
         "{read}"
     );
 
+    // A bool read is the addressed bit, not "byte != 0": 0x39 has set and
+    // clear bits on both sides of every bit.
+    sim.write(1, 20, &[0x39]);
+    for bit in 0..8u8 {
+        let address = format!("DB1.DBX20.{bit}");
+        let out = run_ok(&[
+            "--json",
+            "read",
+            "--plc",
+            "test_plc",
+            "--address",
+            &address,
+            "--type",
+            "bool",
+        ]);
+        let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(
+            v["result"]["value_i"],
+            i64::from((0x39u8 >> bit) & 1),
+            "{address}: {out}"
+        );
+    }
+
     // Tags as stored: the two good ones not bad, the missing DB bad.
     let conn = open_db(&db);
     let mut stmt = conn

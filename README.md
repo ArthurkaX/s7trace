@@ -280,6 +280,12 @@ s7trace -r 127.0.0.1 sql --format jsonl \
   "SELECT * FROM v_tag_status WHERE bad = 1"
 ```
 
+`tag.last_ts` and `last_value_*` (also in `v_tag_status`) are the last stored
+sample, not the last read. Under the default `on_change` hook that is the last
+change: a value that held still for an hour shows an hour-old `last_ts` while
+it is polled every 100 ms. Whether a PLC is being read shows in `status`
+(`last_ok`, `health`) and in `poll_cycle`.
+
 Inspect a stopped or copied database offline:
 
 ```sh

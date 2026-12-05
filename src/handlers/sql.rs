@@ -174,7 +174,10 @@ fn truncation_note(limit: u64, requested_limit: u64) -> String {
              or use `sample-export` for samples"
         )
     } else {
-        format!("note: result truncated at {limit} rows; raise --limit for more")
+        format!(
+            "note: result truncated at {limit} rows; raise --limit for more, page by \
+             time or rowid, or use `sample-export` for samples"
+        )
     }
 }
 

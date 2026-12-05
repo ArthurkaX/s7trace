@@ -138,8 +138,9 @@ pub enum Command {
         #[arg(long = "format", value_enum, default_value_t = Format::Text)]
         format: Format,
 
-        /// Maximum rows to return.
-        #[arg(long = "limit", default_value_t = 200)]
+        /// Maximum rows to return; the default is the server's cap. A cut
+        /// result is reported, never silent.
+        #[arg(long = "limit", default_value_t = 10_000)]
         limit: u64,
 
         /// Query timeout in milliseconds. The server caps this at 30000; a

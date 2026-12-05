@@ -236,6 +236,11 @@ s7trace -r 127.0.0.1 collection-start --plc line1 \
 s7trace -r 127.0.0.1 status
 ```
 
+`status` includes a `writer:` line: how far the sample-writer is behind the
+pollers, now and at worst in the last hour. Lag that keeps growing means
+samples are queued in memory faster than the database takes them; the server
+log then says whether the writer was waiting for the database or writing.
+
 Tags can also be imported from a small YAML-shaped signal file:
 
 ```yaml

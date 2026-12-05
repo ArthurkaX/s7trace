@@ -425,6 +425,8 @@ pub(crate) fn handle_status(state: &ApiState) -> Response {
                 "writer_alive": h.writer_alive(),
                 "writer_restarts": h.writer_restarts(),
                 "writer_last_write_ts": h.writer_last_write_ts(),
+                "writer_lag_ms": h.writer_lag_ms().0,
+                "writer_lag_max_1h_ms": h.writer_lag_ms().1,
                 "pollers_alive": alive,
                 "pollers_total": groups.len(),
                 "poller_restarts": groups.iter().map(|g| g.restarts()).sum::<u64>(),

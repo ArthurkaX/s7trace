@@ -38,6 +38,49 @@ const MIN_STALE_AFTER_MS: u64 = 5_000;
 /// How many poll periods may pass before a group counts as stale.
 const STALE_PERIODS: u64 = 3;
 
+/// Window over which the writer's worst lag is kept, in one-minute buckets.
+const LAG_WINDOW_MINUTES: usize = 60;
+
+/// How far the sample-writer is behind the pollers: from the end of a poll
+/// cycle to its batch being written. Grows while the writer is held up, so
+/// a backlog shows here before it makes groups look stale.
+struct WriterLag {
+    last_us: i64,
+    /// (minute since the epoch, worst lag in that minute).
+    worst: [(i64, i64); LAG_WINDOW_MINUTES],
+}
+
+impl Default for WriterLag {
+    fn default() -> Self {
+        WriterLag {
+            last_us: 0,
+            worst: [(i64::MIN, 0); LAG_WINDOW_MINUTES],
+        }
+    }
+}
+
+impl WriterLag {
+    fn record(&mut self, now: i64, lag_us: i64) {
+        self.last_us = lag_us;
+        let minute = now / 60_000_000;
+        let slot = &mut self.worst[minute as usize % LAG_WINDOW_MINUTES];
+        if slot.0 != minute {
+            *slot = (minute, 0);
+        }
+        slot.1 = slot.1.max(lag_us);
+    }
+
+    fn worst_since(&self, now: i64) -> i64 {
+        let minute = now / 60_000_000;
+        self.worst
+            .iter()
+            .filter(|(m, _)| minute.saturating_sub(*m) < LAG_WINDOW_MINUTES as i64)
+            .map(|(_, lag)| *lag)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-poll-group health
 // ---------------------------------------------------------------------------
@@ -366,6 +409,7 @@ pub struct CollectorHealth {
     /// Last time the writer completed a batch — the heartbeat that was missing
     /// when the writer died silently.
     writer_last_write_ts: AtomicI64,
+    writer_lag: Mutex<WriterLag>,
     samples_written: AtomicU64,
 
     groups: RwLock<HashMap<(i64, i64), Arc<GroupHealth>>>,
@@ -390,6 +434,7 @@ impl CollectorHealth {
             writer_alive: AtomicBool::new(false),
             writer_restarts: AtomicU64::new(0),
             writer_last_write_ts: AtomicI64::new(0),
+            writer_lag: Mutex::new(WriterLag::default()),
             samples_written: AtomicU64::new(0),
             groups: RwLock::new(HashMap::new()),
             db_samples: AtomicI64::new(0),
@@ -440,6 +485,14 @@ impl CollectorHealth {
 
     pub fn writer_last_write_ts(&self) -> Option<i64> {
         opt_ts(self.writer_last_write_ts.load(ORD))
+    }
+
+    /// Writer lag in ms: of the last batch written, and the worst in the
+    /// last hour.
+    pub fn writer_lag_ms(&self) -> (f64, f64) {
+        let lag = self.writer_lag.lock();
+        let ms = |us: i64| us as f64 / 1000.0;
+        (ms(lag.last_us), ms(lag.worst_since(now_us())))
     }
 
     pub fn samples_written(&self) -> u64 {
@@ -553,7 +606,11 @@ impl CollectorHealth {
         if let Some(g) = self.get_group(plc_id, poll_group_id) {
             g.record_cycle(finished_ts, ok, actual_ms, error);
         }
-        self.writer_last_write_ts.store(now_us(), ORD);
+        let now = now_us();
+        self.writer_last_write_ts.store(now, ORD);
+        self.writer_lag
+            .lock()
+            .record(now, (now - finished_ts).max(0));
         self.samples_written.fetch_add(sample_count as u64, ORD);
     }
 
@@ -586,6 +643,24 @@ impl CollectorHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writer_lag_keeps_the_last_and_the_worst_of_the_hour() {
+        let min = 60_000_000;
+        let mut lag = WriterLag::default();
+        lag.record(10 * min, 5_000);
+        lag.record(10 * min + 1, 90_000_000);
+        lag.record(30 * min, 2_000);
+        assert_eq!(
+            (lag.last_us, lag.worst_since(30 * min)),
+            (2_000, 90_000_000)
+        );
+        // An hour on, the burst has left the window.
+        assert_eq!(lag.worst_since(70 * min), 2_000);
+        // A slot reused a full window later starts afresh.
+        lag.record(90 * min, 1_000);
+        assert_eq!(lag.worst_since(90 * min), 1_000);
+    }
 
     #[test]
     fn stale_threshold_scales_with_period_but_has_a_floor() {

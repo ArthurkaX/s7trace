@@ -8,13 +8,18 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
 use crate::engine::registry::SampleBatch;
 use crate::engine::snapshot::Snapshot;
 use crate::health::CollectorHealth;
 use crate::types::*;
+
+/// A batch that takes longer than this to write is reported.
+const SLOW_BATCH: Duration = Duration::from_secs(2);
+/// At most one slow-batch report per this interval.
+const SLOW_REPORT_EVERY: Duration = Duration::from_secs(60);
 
 fn write_samples(conn: &Connection, batch: &SampleBatch) -> Result<(), anyhow::Error> {
     // Retention runs on a separate connection. Keep the cycle, spans, samples,
@@ -374,14 +379,18 @@ fn writer_loop(
     health: &Arc<CollectorHealth>,
     tag_cache: &mut HashMap<i64, (i64, String, String, DataType)>,
 ) -> WriterExit {
+    let mut slow = SlowBatches::default();
     while running.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(batch) => {
                 let ci = batch.cycle_info.clone();
+                let asked = Instant::now();
                 let conn = db.lock();
+                let locked = Instant::now();
                 if let Err(e) = write_samples(&conn, &batch) {
                     error!("sample-writer: write error: {e}");
                 }
+                slow.note(locked - asked, locked.elapsed(), ci.finished_ts);
                 // Update snapshot from every successful poll cycle, regardless
                 // of whether the samples were stored (the snapshot is the live
                 // view for status/API reads — per architecture.md D002).
@@ -407,6 +416,49 @@ fn writer_loop(
         }
     }
     WriterExit::Stopped
+}
+
+/// Batches that took longer than [`SLOW_BATCH`] to write, reported at most
+/// once per [`SLOW_REPORT_EVERY`] with what held them up: waiting for the
+/// connection (another worker using it) or the write itself (the disk, a
+/// checkpoint, another connection's write lock).
+#[derive(Default)]
+struct SlowBatches {
+    count: u32,
+    waited: Duration,
+    wrote: Duration,
+    worst_lag_us: i64,
+    reported: Option<Instant>,
+}
+
+impl SlowBatches {
+    fn note(&mut self, waited: Duration, wrote: Duration, finished_ts: i64) {
+        if waited + wrote < SLOW_BATCH {
+            return;
+        }
+        self.count += 1;
+        self.waited = self.waited.max(waited);
+        self.wrote = self.wrote.max(wrote);
+        self.worst_lag_us = self.worst_lag_us.max(now_us() - finished_ts);
+        if self
+            .reported
+            .is_some_and(|at| at.elapsed() < SLOW_REPORT_EVERY)
+        {
+            return;
+        }
+        warn!(
+            "sample-writer: {} slow batch(es); worst {:.1} s waiting for the connection, \
+             {:.1} s writing, {:.1} s behind the poll",
+            self.count,
+            self.waited.as_secs_f64(),
+            self.wrote.as_secs_f64(),
+            self.worst_lag_us as f64 / 1e6,
+        );
+        *self = SlowBatches {
+            reported: Some(Instant::now()),
+            ..SlowBatches::default()
+        };
+    }
 }
 
 /// Update the in-memory snapshot with tag values from a poll batch.

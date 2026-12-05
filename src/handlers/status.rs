@@ -40,6 +40,22 @@ pub(crate) fn handle_status(cli: &Cli, conn: &Connection, fmt: Format) -> Result
                 "command_queue: pending={} running={}",
                 v["command_queue"]["pending"], v["command_queue"]["running"]
             );
+            let c = &v["collector"];
+            if c["present"] == true {
+                let secs =
+                    |ms: &serde_json::Value| format!("{:.1}s", ms.as_f64().unwrap_or(0.0) / 1000.0);
+                println!(
+                    "writer: {} lag={} (max {} in the last hour) last_write={}",
+                    if c["writer_alive"] == true {
+                        "alive"
+                    } else {
+                        "DEAD"
+                    },
+                    secs(&c["writer_lag_ms"]),
+                    secs(&c["writer_lag_max_1h_ms"]),
+                    cli::format::fmt_ts_us(&c["writer_last_write_ts"])
+                );
+            }
             println!("PLCs:");
             for plc in v["plcs"].as_array().unwrap_or(&Vec::new()) {
                 let pg_array = plc["poll_groups"].as_array().cloned().unwrap_or_default();

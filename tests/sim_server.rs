@@ -240,6 +240,28 @@ fn records_every_type_and_follows_changes() {
         "{:?}",
         bad_states(&db)
     );
+    // Every cycle stored samples, yet each read layout has one span row,
+    // shared by all of them.
+    let conn = open_db(&db);
+    let cycles = || {
+        scalar(
+            &conn,
+            "SELECT COUNT(DISTINCT cycle_id) FROM sample WHERE span_id IS NOT NULL",
+        )
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while cycles() < 5 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(cycles() >= 5, "{} cycles", cycles());
+    assert_eq!(
+        scalar(&conn, "SELECT COUNT(*) FROM read_span"),
+        scalar(
+            &conn,
+            "SELECT COUNT(*) FROM (SELECT DISTINCT plc_id, poll_group_id, db_num,
+                                  byte_offset, byte_len FROM read_span)"
+        )
+    );
     let unknown = sim.unknown_requests();
     assert!(unknown.is_empty(), "unknown PDUs: {unknown:#?}");
     server.stop();

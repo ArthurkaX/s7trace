@@ -21,12 +21,58 @@ const SLOW_BATCH: Duration = Duration::from_secs(2);
 /// At most one slow-batch report per this interval.
 const SLOW_REPORT_EVERY: Duration = Duration::from_secs(60);
 
-fn write_samples(conn: &Connection, batch: &SampleBatch) -> Result<(), anyhow::Error> {
+/// One `read_span` row per read layout, reused by every cycle that reads it.
+///
+/// A row per cycle grew the table to tens of millions of rows in the field,
+/// all copies of a handful of layouts. Keyed by (PLC, poll group, DB, offset,
+/// length); the row id is checked before reuse, since retention deletes a
+/// span once no sample refers to it.
+#[derive(Default)]
+pub(crate) struct SpanIds(HashMap<(i64, i64, i64, i64, i64), i64>);
+
+impl SpanIds {
+    fn id_for(
+        &mut self,
+        conn: &Connection,
+        key: (i64, i64, i64, i64, i64),
+    ) -> rusqlite::Result<i64> {
+        if let Some(&id) = self.0.get(&key) {
+            let exists = conn
+                .prepare_cached("SELECT 1 FROM read_span WHERE id = ?1")?
+                .exists([id])?;
+            if exists {
+                return Ok(id);
+            }
+        }
+        let (plc_id, poll_group_id, db_num, byte_offset, byte_len) = key;
+        conn.prepare_cached(
+            "INSERT INTO read_span (plc_id, poll_group_id, db_num, byte_offset, byte_len, active)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+        )?
+        .execute(rusqlite::params![
+            plc_id,
+            poll_group_id,
+            db_num,
+            byte_offset,
+            byte_len
+        ])?;
+        let id = conn.last_insert_rowid();
+        self.0.insert(key, id);
+        Ok(id)
+    }
+}
+
+fn write_samples(
+    conn: &Connection,
+    spans: &mut SpanIds,
+    batch: &SampleBatch,
+) -> Result<(), anyhow::Error> {
     // Retention runs on a separate connection. Keep the cycle, spans, samples,
     // rollups and events atomic so orphan-span cleanup cannot observe the
-    // interval after a span insert but before its sample insert.
+    // interval after a span insert but before its sample insert, nor delete a
+    // reused span between its check and the samples that refer to it.
     let tx = conn.unchecked_transaction()?;
-    let result = write_samples_inner(&tx, batch);
+    let result = write_samples_inner(&tx, spans, batch);
     match result {
         Ok(()) => {
             tx.commit()?;
@@ -36,7 +82,11 @@ fn write_samples(conn: &Connection, batch: &SampleBatch) -> Result<(), anyhow::E
     }
 }
 
-fn write_samples_inner(conn: &Connection, batch: &SampleBatch) -> Result<(), anyhow::Error> {
+fn write_samples_inner(
+    conn: &Connection,
+    spans: &mut SpanIds,
+    batch: &SampleBatch,
+) -> Result<(), anyhow::Error> {
     let ci = &batch.cycle_info;
 
     // Update PLC runtime status (last_ok_ts / last_error / connectivity)
@@ -114,37 +164,27 @@ fn write_samples_inner(conn: &Connection, batch: &SampleBatch) -> Result<(), any
     )?;
     let cycle_id = conn.last_insert_rowid();
 
-    // Insert only spans that are referenced by stored samples. Persisting one
-    // row for every physical read made failed/on-change cycles create millions
-    // of permanently orphaned read_span rows.
-    let mut span_rowids: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    // Only spans that stored samples refer to: one for every physical read
+    // left millions of orphaned rows behind failed and on-change cycles.
+    let mut span_rowids: HashMap<i64, i64> = HashMap::new();
     let referenced_spans: std::collections::HashSet<i64> =
         batch.samples.iter().filter_map(|s| s.span_id).collect();
     for s in &batch.spans {
         if !referenced_spans.contains(&s.span_id) {
             continue;
         }
-        // read_span has (plc_id, poll_group_id, db_num, byte_offset,
-        // byte_len, active) per the initial migration. `ok` is implicit in
-        // the parent poll_cycle row.
-        conn.execute(
-            "INSERT INTO read_span
-                (plc_id, poll_group_id, db_num, byte_offset, byte_len, active)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![
-                ci.plc_id,
-                ci.poll_group_id,
-                s.db_num as i64,
-                s.byte_offset as i64,
-                s.byte_len as i64,
-                1i32,
-            ],
-        )?;
-        span_rowids.insert(s.span_id, conn.last_insert_rowid());
+        let key = (
+            ci.plc_id,
+            ci.poll_group_id,
+            s.db_num as i64,
+            s.byte_offset as i64,
+            s.byte_len as i64,
+        );
+        span_rowids.insert(s.span_id, spans.id_for(conn, key)?);
     }
 
     if !batch.samples.is_empty() {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO sample
                 (ts, tag_id, vi, vf, span_id, dataset_id, cycle_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -159,7 +199,7 @@ fn write_samples_inner(conn: &Connection, batch: &SampleBatch) -> Result<(), any
 
     // Rollup rows from min_max_rollup / delta_rollup hooks
     if !batch.rollups.is_empty() {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO sample_rollup
                 (dataset_id, tag_id, plc_id, poll_group_id,
                  window_start_ts, window_end_ts, sample_count,
@@ -193,7 +233,7 @@ fn write_samples_inner(conn: &Connection, batch: &SampleBatch) -> Result<(), any
 
     // State intervals from state_duration hook
     if !batch.state_intervals.is_empty() {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO event_marker
                 (dataset_id, plc_id, cycle_id, ts, kind, severity, tag_id, value_i, details_json)
              VALUES (?1, ?2, ?3, ?4, 'state_duration', 'info', ?5, ?6, ?7)",
@@ -254,7 +294,7 @@ fn write_samples_inner(conn: &Connection, batch: &SampleBatch) -> Result<(), any
 
     // Derived event markers
     if !batch.event_markers.is_empty() {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "INSERT INTO event_marker
                 (dataset_id, plc_id, cycle_id, ts, kind, severity, tag_id, value_i, details_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -274,14 +314,14 @@ fn write_samples_inner(conn: &Connection, batch: &SampleBatch) -> Result<(), any
         }
     }
 
+    let mut last = conn.prepare_cached(
+        "UPDATE tag SET last_value_i = COALESCE(?1, last_value_i),
+                        last_value_f = COALESCE(?2, last_value_f),
+                        last_ts = COALESCE(?3, last_ts)
+         WHERE id = ?4",
+    )?;
     for s in &batch.samples {
-        conn.execute(
-            "UPDATE tag SET last_value_i = COALESCE(?1, last_value_i),
-                            last_value_f = COALESCE(?2, last_value_f),
-                            last_ts = COALESCE(?3, last_ts)
-             WHERE id = ?4",
-            rusqlite::params![s.vi, s.vf, s.ts, s.tag_id],
-        )?;
+        last.execute(rusqlite::params![s.vi, s.vf, s.ts, s.tag_id])?;
     }
 
     Ok(())
@@ -326,11 +366,20 @@ pub(crate) fn sample_writer(
     // costs at most a re-read, and rebuilding it on every restart would mean
     // one query per tag right when the writer is already struggling.
     let mut tag_cache: HashMap<i64, (i64, String, String, DataType)> = HashMap::new();
+    let mut spans = SpanIds::default();
 
     let mut restarts: u32 = 0;
     while running.load(Ordering::Relaxed) {
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            writer_loop(&db, &rx, &running, &snapshot, &health, &mut tag_cache)
+            writer_loop(
+                &db,
+                &rx,
+                &running,
+                &snapshot,
+                &health,
+                &mut tag_cache,
+                &mut spans,
+            )
         }));
 
         match outcome {
@@ -359,7 +408,7 @@ pub(crate) fn sample_writer(
     // Final drain: whatever the pollers already sent is still worth storing.
     while let Ok(batch) = rx.try_recv() {
         let conn = db.lock();
-        if let Err(e) = write_samples(&conn, &batch) {
+        if let Err(e) = write_samples(&conn, &mut spans, &batch) {
             error!("sample-writer: drain write error: {e}");
         }
         update_snapshot_from_batch(&snapshot, &conn, &mut tag_cache, &batch);
@@ -378,6 +427,7 @@ fn writer_loop(
     snapshot: &Arc<Snapshot>,
     health: &Arc<CollectorHealth>,
     tag_cache: &mut HashMap<i64, (i64, String, String, DataType)>,
+    spans: &mut SpanIds,
 ) -> WriterExit {
     let mut slow = SlowBatches::default();
     while running.load(Ordering::Relaxed) {
@@ -387,7 +437,7 @@ fn writer_loop(
                 let asked = Instant::now();
                 let conn = db.lock();
                 let locked = Instant::now();
-                if let Err(e) = write_samples(&conn, &batch) {
+                if let Err(e) = write_samples(&conn, spans, &batch) {
                     error!("sample-writer: write error: {e}");
                 }
                 slow.note(locked - asked, locked.elapsed(), ci.finished_ts);
@@ -501,5 +551,39 @@ fn update_snapshot_from_batch(
                 sample.ts,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_layout_keeps_one_span_row_until_retention_deletes_it() {
+        let conn = crate::db::schema::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO plc (id, name, host, rack, slot, enabled) VALUES (1, 'p', 'h', 0, 2, 1);
+             INSERT INTO poll_group (id, name, period_ms, enabled) VALUES (1, 'g', 100, 1);",
+        )
+        .unwrap();
+        let count = || {
+            conn.query_row("SELECT COUNT(*) FROM read_span", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let mut spans = SpanIds::default();
+        let a = spans.id_for(&conn, (1, 1, 5999, 0, 200)).unwrap();
+        assert_eq!(spans.id_for(&conn, (1, 1, 5999, 0, 200)).unwrap(), a);
+        let b = spans.id_for(&conn, (1, 1, 5999, 200, 40)).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(count(), 2);
+
+        // Retention drops a span no sample refers to; the next cycle that
+        // reads the layout gets a fresh row instead of a dangling id.
+        conn.execute("DELETE FROM read_span WHERE id = ?1", [a])
+            .unwrap();
+        let again = spans.id_for(&conn, (1, 1, 5999, 0, 200)).unwrap();
+        assert_ne!(again, a);
+        assert_eq!(spans.id_for(&conn, (1, 1, 5999, 0, 200)).unwrap(), again);
+        assert_eq!(count(), 2);
     }
 }

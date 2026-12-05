@@ -291,8 +291,11 @@ s7trace -r 127.0.0.1 sample-export --tag motor.speed --tag motor.state \
 ```
 
 Times are UTC (`YYYY-MM-DD[ HH:MM[:SS]]`), RFC 3339 with an offset, or Unix
-microseconds; `--until` is exclusive. Rows carry `span_id`, so fields read in
-the same physical read can be joined.
+microseconds; `--until` is exclusive. Rows carry `cycle_id` and `span_id`:
+samples of one poll cycle share `cycle_id`, and `span_id` names the DB range
+read in one request (one `read_span` row per range, shared by every cycle that
+reads it). To rebuild the state at one poll, group by `cycle_id` rather than by
+timestamp.
 
 Restarts and pauses are recorded in `event_marker`: `server_start` (with the
 downtime since the previous stop), `server_stop`, `collection_start` and

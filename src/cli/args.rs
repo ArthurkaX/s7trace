@@ -397,8 +397,8 @@ pub enum Command {
         #[arg(long = "db")]
         db: u16,
 
-        /// Start offset.
-        #[arg(long = "start")]
+        /// Start byte offset in the DB.
+        #[arg(long = "start", visible_alias = "offset")]
         start: usize,
 
         /// Number of bytes.

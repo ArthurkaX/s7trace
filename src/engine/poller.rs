@@ -161,18 +161,23 @@ impl PlcPoller {
 
     /// Decode a single tag's value from raw bytes, evaluate storage hook,
     /// and update all output collections. Shared by block-read and multi-read paths.
+    ///
+    /// `ts` is when the PLC's answer arrived, the same for every tag it
+    /// carried: they are one reading, and a time per decode only spread
+    /// them over a few microseconds that meant nothing.
+    #[allow(clippy::too_many_arguments)]
     fn decode_and_store_tag(
         &mut self,
         tag: &TagRow,
         tag_data: &[u8],
         span_id: i64,
+        ts: i64,
         samples: &mut Vec<SampleRecord>,
         rollups: &mut Vec<RollupRecord>,
         state_intervals: &mut Vec<StateIntervalRecord>,
         event_markers: &mut Vec<EventMarkerRecord>,
     ) {
         let (vi, vf) = crate::codec::decode_value(tag_data, tag.data_type, tag.bit_offset);
-        let ts = now_us();
 
         let prev_counter: Option<i64> =
             if let Some(HookState::CounterDelta(s)) = self.tag_states.get(&tag.id) {
@@ -275,6 +280,7 @@ impl PlcPoller {
                 SpanKind::BlockRead => {
                     match client.read_db(span.db_num, span.byte_offset, span.byte_len) {
                         Ok(data) => {
+                            let answered = now_us();
                             spans.push(SpanResult {
                                 span_id,
                                 db_num: span.db_num,
@@ -297,6 +303,7 @@ impl PlcPoller {
                                         &tag,
                                         &data[offset_in_span..end],
                                         span_id,
+                                        answered,
                                         &mut samples,
                                         &mut rollups,
                                         &mut state_intervals,
@@ -337,6 +344,7 @@ impl PlcPoller {
                 }
                 SpanKind::MultiRead => match client.read_multi(&span.multi_items) {
                     Ok(results) => {
+                        let answered = now_us();
                         spans.push(SpanResult {
                             span_id,
                             db_num: span.db_num,
@@ -398,6 +406,7 @@ impl PlcPoller {
                                             &tag,
                                             &result.data[offset_in_item..end],
                                             span_id,
+                                            answered,
                                             &mut samples,
                                             &mut rollups,
                                             &mut state_intervals,
@@ -527,6 +536,7 @@ impl PlcPoller {
                     &tag,
                     &data[..tag.byte_size],
                     span_id,
+                    now_us(),
                     samples,
                     rollups,
                     state_intervals,
@@ -1061,6 +1071,27 @@ mod tests {
         assert!(result.cycle_info.ok);
         assert_eq!(result.samples.len(), 3);
         assert!(result.bad_tags.is_empty());
+        // One answer, one time.
+        assert!(result.samples.windows(2).all(|w| w[0].ts == w[1].ts));
+    }
+
+    #[test]
+    fn tags_of_one_block_read_share_its_time() {
+        let mut plc = MockPlcClient::new("test");
+        plc.connect().unwrap();
+        let mut tags = single_tag();
+        let mut second = tags[0].clone();
+        (second.id, second.name, second.address, second.byte_offset) =
+            (2, "t2".into(), "DB1.DBW2".into(), 2);
+        tags.push(second);
+        plc.seed(1, 0, vec![0x00, 0x0A, 0x00, 0x14]);
+
+        let mut poller = poller_for(&tags);
+        assert_eq!(poller.plan.spans.len(), 1);
+        assert_eq!(poller.plan.spans[0].kind, SpanKind::BlockRead);
+        let result = poller.poll_once(&mut plc).unwrap();
+        assert_eq!(result.samples.len(), 2);
+        assert_eq!(result.samples[0].ts, result.samples[1].ts);
     }
 
     /// One tag, so the plan is a single BlockRead span.

@@ -315,8 +315,9 @@ Times are UTC (`YYYY-MM-DD[ HH:MM[:SS]]`), RFC 3339 with an offset, or Unix
 microseconds; `--until` is exclusive. Rows carry `cycle_id` and `span_id`:
 samples of one poll cycle share `cycle_id`, and `span_id` names the DB range
 read in one request (one `read_span` row per range, shared by every cycle that
-reads it). To rebuild the state at one poll, group by `cycle_id` rather than by
-timestamp.
+reads it). `ts` is when the PLC answered that request, the same for every tag
+it carried; a cycle that needs several requests spans a few milliseconds. To
+rebuild the state at one poll, group by `cycle_id` rather than by timestamp.
 
 Restarts and pauses are recorded in `event_marker`: `server_start` (with the
 downtime since the previous stop), `server_stop`, `collection_start` and

@@ -395,16 +395,6 @@ mod tests {
         buf
     }
 
-    fn pick_port() -> u16 {
-        // Bind and drop quickly to pick a free port. Small race window
-        // remains; in tests we use distinct seeds per call to reduce
-        // collisions across parallel test threads.
-        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let p = l.local_addr().unwrap().port();
-        drop(l);
-        p
-    }
-
     /// Spawn the HTTP server in a thread. Returns the port that the
     /// server actually bound to (after retries on EADDRINUSE).
     fn spawn_server(db: Arc<Mutex<Connection>>) -> u16 {

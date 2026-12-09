@@ -69,6 +69,8 @@ pub struct Server {
     pollers: PollerRegistry,
     pdu_cache: PduCache,
     http_bind: Option<String>,
+    // Read only under cfg(windows) (the control window); dead on other targets.
+    #[cfg_attr(not(windows), allow(dead_code))]
     control_window: bool,
     overrun_mode: OverrunMode,
     startup_vacuum: bool,
@@ -726,7 +728,6 @@ impl Server {
     }
 
     /// Request graceful shutdown.
-    #[allow(dead_code)]
     pub fn shutdown(&self) {
         info!("shutdown requested");
         self.running.store(false, Ordering::Relaxed);

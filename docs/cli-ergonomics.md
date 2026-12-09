@@ -29,7 +29,7 @@ opportunities for drift in a large reused set.
 - `poll-group-set-period` changes cadence without recreating the group.
 - Bare remote hosts and full URLs are normalized consistently.
 
-## Proposal 1: declarative `set-apply`
+## Proposal 1: declarative `set-apply` (not implemented)
 
 One version-controlled file should describe the desired state of a diagnostic
 set. The tool would diff it against live state, show the plan, and reconcile
@@ -61,7 +61,7 @@ s7trace -r recorder-host set-apply --file intermittent_fault.yaml
 The important property is atomic intent: a complete set should not appear
 healthy while half its members remain disabled or attached to an old cadence.
 
-## Proposal 2: set-level cadence
+## Proposal 2: set-level cadence (not implemented)
 
 Today cadence is stored on the tag. A set-level default poll group, with an
 optional per-tag override, would make “record this investigation at 150 ms” one
@@ -71,7 +71,7 @@ This requires a schema and planner decision because one tag may belong to
 multiple sets. The implementation must define whether the fastest enabled set
 wins, duplicate sampling is allowed, or membership is constrained.
 
-## Proposal 3: structure-aware expansion
+## Proposal 3: structure-aware expansion (not implemented)
 
 The most error-prone part of S7 diagnostics is manually deriving packed UDT
 offsets. A future importer could consume type information exported by

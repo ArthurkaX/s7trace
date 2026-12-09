@@ -59,7 +59,7 @@ text as usual.
 | `plc_error` | yes | 2 | Talking to the PLC failed (unreachable, read error). |
 | `command_failed` | no | 2 | The operation ran and failed for another reason. |
 | `cancelled` | no | 2 | The command was cancelled before it ran. |
-| `server_unavailable` | yes | 3 | The server could not be reached. |
+| `server_unavailable` | yes | 3 | The server could not be reached, or is still starting up (HTTP 503 `server starting: ...` during startup `VACUUM`). |
 | `timeout` | yes | 3 | The command was queued but did not finish in time. It may still run. |
 | `pending` | yes | 3 | `command-result`: the command has not finished yet. |
 | `server_error` | no | 4 | The server answered with an internal error or an unreadable response. |

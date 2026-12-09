@@ -25,7 +25,8 @@ CLI ──enqueue (HTTP)──▶  command_queue ──claim──▶ command_wo
 
 - **Server** (`s7trace server`): owns the PLC connections, the poller threads,
   the command queue worker, the config-apply worker, the sample-writer, and the
-  HTTP API.
+  HTTP API. The HTTP API binds early and answers HTTP 503 (`server starting: <step>`)
+  while startup `VACUUM` and initialization run, before collection starts.
 - **Client** (the other subcommands): mutating/action commands are routed to a
   running server with `-r HOST`. They are serialized and **enqueued** on the
   durable SQLite command queue; the server claims and executes them and writes
@@ -60,7 +61,8 @@ thin validate-and-enqueue client.
   Reconnects use capped exponential backoff + jitter to avoid hammering an
   offline PLC. A poller does not touch the socket directly — it drives a
   [`PlcHandle`] to the per-PLC actor (below) at a priority equal to its poll
-  period.
+  period. All tags decoded from a single PLC answer share the same arrival
+  timestamp (`ts`).
 - **PLC actor** (`plc/actor.rs`): one connection-owning thread per PLC, serving
   reads from a **priority mailbox**. A single S7 connection serializes reads on
   the wire regardless; the actor makes that serialization *fair*. Previously

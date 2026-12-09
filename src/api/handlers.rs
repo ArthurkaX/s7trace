@@ -765,3 +765,237 @@ pub(crate) fn handle_sql(db: &Arc<Mutex<Connection>>, query: &[(String, String)]
         "max_rows": SQL_MAX_ROWS,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::remote::RemoteError;
+    use crate::db::schema;
+    use crate::health::CollectorHealth;
+    use crate::types::ErrorCode;
+
+    fn db() -> Arc<Mutex<Connection>> {
+        Arc::new(Mutex::new(schema::open_memory().expect("memory db")))
+    }
+
+    fn q(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// `n` rows of one integer column, produced by SQLite itself.
+    fn series(n: u64) -> String {
+        format!(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x-(-1) FROM c WHERE x < {n}) \
+             SELECT x FROM c"
+        )
+    }
+
+    fn sql(query: &str, extra: &[(&str, &str)]) -> Response {
+        let mut p = vec![("query", query)];
+        p.extend_from_slice(extra);
+        handle_sql(&db(), &q(&p))
+    }
+
+    fn body(r: &Response) -> serde_json::Value {
+        serde_json::from_str(&r.body).expect("json body")
+    }
+
+    #[test]
+    fn sql_default_limit_is_200_and_marks_truncation() {
+        let r = sql(&series(300), &[]);
+        assert_eq!(r.status, 200);
+        let v = body(&r);
+        assert_eq!(v["limit"], 200);
+        assert_eq!(v["count"], 200);
+        assert_eq!(v["rows"].as_array().unwrap().len(), 200);
+        assert_eq!(v["truncated"], true);
+        assert_eq!(v["max_rows"], 10_000);
+    }
+
+    #[test]
+    fn sql_ceiling_cuts_a_larger_request_to_max_rows() {
+        let r = sql(&series(SQL_MAX_ROWS + 1), &[("limit", "1000000")]);
+        assert_eq!(r.status, 200);
+        let v = body(&r);
+        assert_eq!(v["limit"], SQL_MAX_ROWS);
+        assert_eq!(v["count"], SQL_MAX_ROWS);
+        assert_eq!(v["truncated"], true);
+        assert_eq!(v["max_rows"], SQL_MAX_ROWS);
+    }
+
+    #[test]
+    fn sql_result_of_exactly_the_cap_is_not_truncated() {
+        let r = sql(&series(SQL_MAX_ROWS), &[("limit", "50000")]);
+        let v = body(&r);
+        assert_eq!(v["count"], SQL_MAX_ROWS);
+        assert_eq!(v["truncated"], false);
+        // One row fewer than asked for, just under the cap.
+        let v = body(&sql(&series(10), &[("limit", "10")]));
+        assert_eq!(v["count"], 10);
+        assert_eq!(v["truncated"], false);
+    }
+
+    #[test]
+    fn sql_lower_limit_wins_and_query_limit_cannot_widen_it() {
+        let v = body(&sql(&series(50), &[("limit", "5")]));
+        assert_eq!(
+            (v["limit"].clone(), v["count"].clone()),
+            (5.into(), 5.into())
+        );
+        assert_eq!(v["truncated"], true);
+
+        // A smaller LIMIT in the query text lowers the cap; the query then
+        // returns exactly that many rows, so nothing was cut.
+        let v = body(&sql(
+            &format!("{} LIMIT 3", series(50)),
+            &[("limit", "100")],
+        ));
+        assert_eq!(v["limit"], 3);
+        assert_eq!(v["count"], 3);
+        assert_eq!(v["truncated"], false);
+
+        // A larger LIMIT in the query text does not raise it.
+        let v = body(&sql(&format!("{} LIMIT 90", series(50)), &[("limit", "4")]));
+        assert_eq!(v["limit"], 4);
+        assert_eq!(v["count"], 4);
+        assert_eq!(v["truncated"], true);
+    }
+
+    #[test]
+    fn sql_rejections_are_http_400_with_an_error_message() {
+        let d = db();
+        let missing = handle_sql(&d, &[]);
+        assert_eq!(missing.status, 400);
+        assert_eq!(body(&missing)["error"], "missing query parameter");
+
+        let write = handle_sql(&d, &q(&[("query", "DELETE FROM tag")]));
+        assert_eq!(write.status, 400);
+        assert_eq!(body(&write)["error"], "only SELECT/WITH/PRAGMA allowed");
+
+        let bad = handle_sql(&d, &q(&[("query", "SELECT FROM nowhere")]));
+        assert_eq!(bad.status, 400);
+        assert!(body(&bad)["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("sql error: "));
+    }
+
+    #[test]
+    fn sql_deadline_is_a_503_that_names_the_limit() {
+        // An unbounded recursive CTE that never yields a row: only the
+        // watchdog can end it.
+        let r = sql(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x-(-1) FROM c) \
+             SELECT x FROM c WHERE x < 0",
+            &[("timeout_ms", "100")],
+        );
+        assert_eq!(r.status, 503);
+        let msg = body(&r)["error"].as_str().unwrap().to_string();
+        assert!(msg.contains("exceeded the 100ms limit"), "{msg}");
+    }
+
+    /// The statuses the handlers produce, seen by the CLI: the code, the
+    /// retry flag and the exit code follow `docs/machine-output.md`.
+    #[test]
+    fn handler_statuses_map_to_documented_codes() {
+        let table = [
+            (400, ErrorCode::InvalidArgument, false, 1),
+            (401, ErrorCode::Unauthorized, false, 1),
+            (404, ErrorCode::NotFound, false, 1),
+            (409, ErrorCode::Conflict, false, 1),
+            (503, ErrorCode::ServerUnavailable, true, 3),
+            (500, ErrorCode::ServerError, false, 4),
+        ];
+        for (status, code, retryable, exit) in table {
+            let c = RemoteError::Http {
+                status,
+                message: "m".into(),
+            }
+            .code();
+            assert_eq!(c, code, "status {status}");
+            assert_eq!(c.retryable(), retryable, "status {status}");
+            assert_eq!(c.exit_code() as i32, exit, "status {status}");
+        }
+        // The handlers really answer with those statuses.
+        let d = db();
+        assert_eq!(handle_command_get(&d, 9999).status, 404);
+        assert_eq!(handle_command_cancel(&d, 9999).status, 404);
+        assert_eq!(handle_command_post(&d, b"not json").status, 400);
+    }
+
+    /// Every row of the error-code table in the docs agrees with
+    /// `ErrorCode::{as_str, retryable, exit_code}`.
+    #[test]
+    fn error_codes_match_the_docs_table() {
+        let doc = include_str!("../../docs/machine-output.md");
+        let all = [
+            ErrorCode::InvalidArgument,
+            ErrorCode::InvalidAddress,
+            ErrorCode::ServerRequired,
+            ErrorCode::NotFound,
+            ErrorCode::Conflict,
+            ErrorCode::Unauthorized,
+            ErrorCode::SqlError,
+            ErrorCode::QueryTimeout,
+            ErrorCode::PlcError,
+            ErrorCode::CommandFailed,
+            ErrorCode::Cancelled,
+            ErrorCode::ServerUnavailable,
+            ErrorCode::Timeout,
+            ErrorCode::Pending,
+            ErrorCode::ServerError,
+            ErrorCode::Internal,
+        ];
+        let mut seen = 0;
+        for line in doc.lines() {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            // `| `code` | yes/no | N | meaning |` gives 6 cells with the outer empty ones.
+            if cells.len() < 5 || !cells[1].starts_with('`') || cells[2].is_empty() {
+                continue;
+            }
+            let name = cells[1].trim_matches('`');
+            let Some(code) = all.iter().copied().find(|c| c.as_str() == name) else {
+                continue;
+            };
+            if !matches!(cells[2], "yes" | "no") {
+                continue;
+            }
+            assert_eq!(code.retryable(), cells[2] == "yes", "retryable of {name}");
+            assert_eq!(
+                code.exit_code() as i32,
+                cells[3].parse::<i32>().unwrap(),
+                "exit of {name}"
+            );
+            seen += 1;
+        }
+        assert_eq!(seen, all.len(), "every code has a row in the docs table");
+    }
+
+    /// While the server is starting, `/v1/sql` does not run the query: it
+    /// answers 503 with the startup step, which the CLI reads as
+    /// `server_unavailable` (retryable, exit 3), not as `query_timeout`.
+    #[test]
+    fn starting_server_does_not_run_sql_and_is_retryable() {
+        let health = Arc::new(CollectorHealth::new());
+        health.starting("vacuum 7% reading");
+        let state = super::super::ApiState {
+            db: db(),
+            health: Some(health),
+        };
+        let r = super::super::route(&state, "GET", "/v1/sql", &q(&[("query", "SELECT 1")]), b"");
+        assert_eq!(r.status, 503);
+        let msg = body(&r)["error"].as_str().unwrap().to_string();
+        assert_eq!(msg, "server starting: vacuum 7% reading");
+        let c = RemoteError::Http {
+            status: r.status,
+            message: msg,
+        }
+        .code();
+        assert_eq!(c, ErrorCode::ServerUnavailable);
+        assert!(c.retryable());
+        assert_eq!(c.exit_code() as i32, 3);
+    }
+}

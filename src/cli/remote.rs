@@ -358,22 +358,19 @@ fn exchange(host: &str, port: u16, req: &str, timeout: Duration) -> Result<Strin
 
 fn parse_base(s: &str) -> Result<(String, u16)> {
     let s = s.trim();
-    let s = s
-        .strip_prefix("http://")
-        .or_else(|| s.strip_prefix("https://"))
-        .ok_or_else(|| {
-            coded(
-                ErrorCode::InvalidArgument,
-                format!("URL must start with http:// or https://: {s}"),
-            )
-        })?;
-    // No TLS support yet; warn if https
+    // No TLS support yet: refuse https instead of speaking plain HTTP to it.
     if s.starts_with("https://") {
         return Err(coded(
             ErrorCode::InvalidArgument,
             format!("https is not supported (no TLS dependency): {s}"),
         ));
     }
+    let s = s.strip_prefix("http://").ok_or_else(|| {
+        coded(
+            ErrorCode::InvalidArgument,
+            format!("URL must start with http://: {s}"),
+        )
+    })?;
     // strip trailing slash
     let s = s.trim_end_matches('/');
     if let Some((host_port, _path)) = s.split_once('/') {
@@ -521,6 +518,21 @@ mod tests {
             ("10.0.0.1".to_string(), 8080)
         );
         assert_eq!(parse_base("http://host").unwrap(), ("host".to_string(), 80));
+    }
+
+    #[test]
+    fn parse_base_refuses_https_and_bad_urls() {
+        // There is no TLS: an https URL must not be quietly spoken as plain HTTP.
+        let e = parse_base("https://host:7707").unwrap_err().to_string();
+        assert!(e.contains("https is not supported"), "{e}");
+        assert!(parse_base("host:7707").is_err());
+        assert!(parse_base("http://host:notaport").is_err());
+        assert!(parse_base("http://host:99999").is_err());
+        assert_eq!(
+            parse_base("  http://h:1  ").unwrap(),
+            ("h".to_string(), 1),
+            "surrounding spaces are trimmed"
+        );
     }
 
     #[test]

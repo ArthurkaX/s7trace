@@ -28,6 +28,21 @@ pub struct ImportSignal {
     pub data_type: Option<String>,
 }
 
+/// A YAML scalar as written after `key:`: an unquoted value ends at ` #`
+/// (a comment), a quoted one is taken between its quotes.
+fn scalar(raw: &str) -> String {
+    let v = raw.trim();
+    for q in ['"', '\''] {
+        if let Some(rest) = v.strip_prefix(q) {
+            if let Some(end) = rest.find(q) {
+                return rest[..end].to_string();
+            }
+        }
+    }
+    let end = v.find(" #").or_else(|| v.find("\t#")).unwrap_or(v.len());
+    v[..end].trim().to_string()
+}
+
 /// Parse the `signals:` block from a YAML-shaped file.
 ///
 /// - Everything before the `signals:` line is ignored.
@@ -60,7 +75,7 @@ pub fn parse_signals(content: &str) -> Result<Vec<ImportSignal>> {
             if let Some(prev) = current.take() {
                 signals.push(prev);
             }
-            let name = rest.trim().to_string();
+            let name = scalar(rest);
             current = Some(ImportSignal {
                 name,
                 address: String::new(),
@@ -68,9 +83,9 @@ pub fn parse_signals(content: &str) -> Result<Vec<ImportSignal>> {
             });
         } else if let Some(ref mut sig) = current {
             if let Some(addr) = trimmed.strip_prefix("address:") {
-                sig.address = addr.trim().to_string();
+                sig.address = scalar(addr);
             } else if let Some(dt) = trimmed.strip_prefix("type:") {
-                sig.data_type = Some(dt.trim().to_string());
+                sig.data_type = Some(scalar(dt));
             }
             // Other keys inside a signal entry are ignored
         }
@@ -211,5 +226,51 @@ signals:
     fn test_infer_type_unknown() {
         let result = infer_type("DB1.XXX100");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn parse_signals_keeps_the_documented_inline_comment_out_of_the_type() {
+        // The module doc shows `type: i16        # optional`.
+        let yaml = "signals:\n  - name: A # first\n    address: DB1.DBW0  # word\n    type: i16        # optional\n";
+        let s = parse_signals(yaml).unwrap();
+        assert_eq!(s[0].name, "A");
+        assert_eq!(s[0].address, "DB1.DBW0");
+        assert_eq!(s[0].data_type.as_deref(), Some("i16"));
+    }
+
+    #[test]
+    fn parse_signals_strips_quotes_around_values() {
+        let yaml = "signals:\n  - name: \"Quoted\"\n    address: 'DB1.DBW0'\n    type: \"i16\"\n";
+        let s = parse_signals(yaml).unwrap();
+        assert_eq!(s[0].name, "Quoted");
+        assert_eq!(s[0].address, "DB1.DBW0");
+        assert_eq!(s[0].data_type.as_deref(), Some("i16"));
+    }
+
+    #[test]
+    fn parse_signals_accepts_crlf_line_endings() {
+        let yaml = "signals:\r\n  - name: A\r\n    address: DB1.DBW0\r\n  - name: B\r\n    address: DB1.DBX2.0\r\n";
+        let s = parse_signals(yaml).unwrap();
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[1].address, "DB1.DBX2.0");
+    }
+
+    #[test]
+    fn parse_signals_reports_a_missing_address_or_name() {
+        let e = parse_signals("signals:\n  - name: A\n").unwrap_err();
+        assert!(e.to_string().contains("'A' has no address"), "{e}");
+        let e = parse_signals("signals:\n  - name:\n    address: DB1.DBW0\n").unwrap_err();
+        assert!(e.to_string().contains("empty name"), "{e}");
+        // A signals block with no entries is the same error as no block.
+        let e = parse_signals("signals:\n  # nothing\n").unwrap_err();
+        assert!(e.to_string().contains("no signals found"), "{e}");
+    }
+
+    #[test]
+    fn parse_signals_ignores_entries_before_the_signals_block() {
+        let yaml = "other:\n  - name: X\n    address: DB9.DBW0\nsignals:\n  - name: A\n    address: DB1.DBW0\n";
+        let s = parse_signals(yaml).unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].name, "A");
     }
 }

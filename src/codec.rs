@@ -170,4 +170,64 @@ mod tests {
         let (vi, _vf) = decode_value(&[0b01000000], DataType::Bool, Some(5));
         assert_eq!(vi, Some(0));
     }
+
+    #[test]
+    fn a_32_bit_value_keeps_its_sign_and_range() {
+        assert_eq!(
+            decode_value(&[0xFF, 0xFF, 0xFF, 0xFE], DataType::I32, None).0,
+            Some(-2)
+        );
+        // u32 above i32::MAX must not wrap negative.
+        assert_eq!(
+            decode_value(&[0xFF, 0xFF, 0xFF, 0xFF], DataType::U32, None).0,
+            Some(4_294_967_295)
+        );
+        assert_eq!(
+            decode_value(&[0x80, 0x00, 0x00, 0x00], DataType::U32, None).0,
+            Some(2_147_483_648)
+        );
+        assert_eq!(
+            decode_value(&[0x80, 0x00, 0x00, 0x00], DataType::I32, None).0,
+            Some(-2_147_483_648)
+        );
+    }
+
+    #[test]
+    fn a_short_answer_decodes_to_no_value_never_a_guess() {
+        for (dt, len) in [
+            (DataType::Bool, 0),
+            (DataType::I16, 1),
+            (DataType::U16, 1),
+            (DataType::I32, 3),
+            (DataType::U32, 3),
+            (DataType::F32, 3),
+        ] {
+            assert_eq!(
+                decode_value(&vec![0xFF; len], dt, None),
+                (None, None),
+                "{dt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_bit_of_a_bool_byte_is_read_on_its_own() {
+        let byte = [0x39u8]; // 0b0011_1001
+        for bit in 0..8u8 {
+            let want = ((0x39u8 >> bit) & 1) as i64;
+            assert_eq!(
+                decode_value(&byte, DataType::Bool, Some(bit)).0,
+                Some(want),
+                "bit {bit}"
+            );
+        }
+    }
+
+    #[test]
+    fn f32_nan_and_infinity_survive_decoding() {
+        let (vi, vf) = decode_value(&f32::INFINITY.to_be_bytes(), DataType::F32, None);
+        assert_eq!((vi, vf), (None, Some(f64::INFINITY)));
+        let (_, vf) = decode_value(&f32::NAN.to_be_bytes(), DataType::F32, None);
+        assert!(vf.unwrap().is_nan());
+    }
 }

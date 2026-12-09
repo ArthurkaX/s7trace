@@ -216,12 +216,15 @@ pub fn insert_tag(
     let address_str = if let Some(bit) = address.bit_offset {
         format!("DB{}.DBX{}.{}", address.db_num, address.byte_offset, bit)
     } else {
-        format!(
-            "DB{}.DB{}{}",
-            address.db_num,
-            byte_size_label(data_type),
-            address.byte_offset
-        )
+        // The area the address was written with, so a bool on a DBB byte is not
+        // stored as DBX<n> (which reads back as bit n of byte 0).
+        let label = match address.area {
+            Some(AddressArea::Word) => "W",
+            Some(AddressArea::DWord) => "D",
+            Some(AddressArea::Byte) => "B",
+            Some(AddressArea::Bit) | None => byte_size_label(data_type),
+        };
+        format!("DB{}.DB{}{}", address.db_num, label, address.byte_offset)
     };
 
     // A DBW address is an unsigned word on S7; binding it to signed i16
@@ -476,5 +479,53 @@ mod tests {
         assert!("int".parse::<DataType>().is_err());
         assert!("i16".parse::<DataType>().is_ok());
         assert!("u16".parse::<DataType>().is_ok());
+    }
+
+    /// The address a new tag stores must name the same bytes it was given:
+    /// it is what `tag-list`, exports and a later parse read back.
+    #[test]
+    fn a_new_tags_stored_address_parses_back_to_its_own_offset() {
+        let conn = crate::db::schema::open_memory().unwrap();
+        conn.execute_batch("INSERT INTO plc (name, host) VALUES ('p', 'h')")
+            .unwrap();
+        // (address given, type): a byte-wide flag read as bool, a wide type, a bit.
+        let cases = [
+            ("DB1.DBB5", DataType::Bool),
+            ("DB1.DBW8", DataType::I16),
+            ("DB1.DBD12", DataType::F32),
+            ("DB1.DBX20.3", DataType::Bool),
+            ("DB1.DBD30", DataType::I16),
+        ];
+        for (i, (addr, dt)) in cases.into_iter().enumerate() {
+            let parsed = S7Address::parse(addr).unwrap();
+            let name = format!("t{i}");
+            super::insert_tag(
+                &conn,
+                "p",
+                &name,
+                &parsed,
+                dt,
+                "g",
+                "on_change",
+                "on_change",
+                "state",
+                None,
+            )
+            .unwrap();
+            let (stored, off, bit): (String, usize, Option<u8>) = conn
+                .query_row(
+                    "SELECT address, byte_offset, bit_offset FROM tag WHERE name = ?1",
+                    [&name],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            let back = S7Address::parse(&stored).unwrap();
+            assert_eq!(
+                (back.byte_offset, back.bit_offset),
+                (off, bit),
+                "{addr} as {dt:?} was stored as {stored}"
+            );
+            assert_eq!(off, parsed.byte_offset, "{addr}");
+        }
     }
 }

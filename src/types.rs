@@ -622,6 +622,34 @@ mod tests {
             Some(AddressArea::Bit)
         );
     }
+
+    #[test]
+    fn addresses_out_of_range_or_malformed_are_errors_not_wraps() {
+        // DB number is a u16.
+        assert!(S7Address::parse("DB65536.DBW0").is_err());
+        assert_eq!(S7Address::parse("DB65535.DBW0").unwrap().db_num, 65535);
+        // An offset that does not fit usize.
+        assert!(S7Address::parse("DB1.DBW99999999999999999999999").is_err());
+        // Bit index beyond a byte, in both forms.
+        assert!(S7Address::parse("DB1.DBX0.9").is_err());
+        assert_eq!(S7Address::parse("DB1.DBX15").unwrap().bit_offset, Some(7));
+        // Whitespace, sign, case and empty parts are not part of the format.
+        for bad in [
+            "",
+            " DB1.DBW0",
+            "DB1.DBW0 ",
+            "DB1.DBW-1",
+            "db1.dbw0",
+            "DB.DBW0",
+            "DB1.DBW",
+            "DB1..DBW0",
+            "DB1.DBX1.",
+            "DB1.DBX.1",
+            "DB1.DBW0.0",
+        ] {
+            assert!(S7Address::parse(bad).is_err(), "{bad:?} must not parse");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

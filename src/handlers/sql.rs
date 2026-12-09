@@ -272,4 +272,56 @@ mod tests {
         assert!(capped.contains("cannot raise it"), "{capped}");
         assert!(capped.contains("sample-export"), "{capped}");
     }
+
+    #[test]
+    fn query_local_stops_at_the_cap_and_says_so() {
+        let conn = Connection::open_in_memory().unwrap();
+        let q = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5) \
+                 SELECT i FROM n";
+        let (cols, rows, truncated) = query_local(&conn, q, 3).unwrap();
+        assert_eq!(cols, ["i"]);
+        assert_eq!(rows.len(), 3);
+        assert!(truncated);
+        // Exactly the cap is not truncation: one extra row is what tells.
+        let (_, rows, truncated) = query_local(&conn, q, 5).unwrap();
+        assert_eq!((rows.len(), truncated), (5, false));
+        // The query's own LIMIT cannot widen the cap.
+        let (_, rows, truncated) = query_local(&conn, &format!("{q} LIMIT 100"), 2).unwrap();
+        assert_eq!((rows.len(), truncated), (2, true));
+    }
+
+    #[test]
+    fn query_local_renders_every_sqlite_type() {
+        let conn = Connection::open_in_memory().unwrap();
+        let (_, rows, _) = query_local(
+            &conn,
+            "SELECT NULL, 7, 1.5, 'x', X'0aff', 9223372036854775807",
+            10,
+        )
+        .unwrap();
+        let r = rows[0].as_array().unwrap();
+        assert_eq!(r[0], serde_json::Value::Null);
+        assert_eq!(r[1], 7);
+        assert_eq!(r[2], 1.5);
+        assert_eq!(r[3], "x");
+        assert!(r[4].is_string());
+        assert_eq!(r[5], i64::MAX);
+    }
+
+    #[test]
+    fn query_local_runs_only_the_first_statement() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t (a)").unwrap();
+        // A trailing statement is not run, whether or not it is reported.
+        let _ = query_local(&conn, "SELECT 1; DROP TABLE t", 10);
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 't'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "the table must survive");
+        assert!(query_local(&conn, "SELECT * FROM missing", 10).is_err());
+    }
 }

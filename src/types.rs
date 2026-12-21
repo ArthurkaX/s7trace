@@ -532,6 +532,23 @@ mod tests {
     }
 
     #[test]
+    fn address_out_of_range_display_omits_an_empty_address() {
+        let with = PlcError::AddressOutOfRange {
+            address: "DB1.DBB0".into(),
+            detail: "DB not found".into(),
+        };
+        assert_eq!(
+            with.to_string(),
+            "address DB1.DBB0 out of range: DB not found"
+        );
+        let without = PlcError::AddressOutOfRange {
+            address: String::new(),
+            detail: "DB not found".into(),
+        };
+        assert_eq!(without.to_string(), "address out of range: DB not found");
+    }
+
+    #[test]
     fn test_parse_s7_word() {
         let a = S7Address::parse("DB5999.DBW22").unwrap();
         assert_eq!(a.db_num, 5999);
@@ -717,7 +734,11 @@ impl fmt::Display for PlcError {
             PlcError::Timeout(d) => write!(f, "timeout: {d}"),
             PlcError::Disconnected(d) => write!(f, "disconnected: {d}"),
             PlcError::AddressOutOfRange { address, detail } => {
-                write!(f, "address {address} out of range: {detail}")
+                if address.is_empty() {
+                    write!(f, "address out of range: {detail}")
+                } else {
+                    write!(f, "address {address} out of range: {detail}")
+                }
             }
             PlcError::DecodeError { detail } => write!(f, "decode error: {detail}"),
             PlcError::ProtocolError(d) => write!(f, "protocol error: {d}"),
@@ -927,7 +948,7 @@ pub enum ExitCode {
 pub enum ErrorCode {
     /// A flag or value in the request is wrong.
     InvalidArgument,
-    /// The S7 address does not parse.
+    /// The S7 address does not parse or is out of range.
     InvalidAddress,
     /// The command needs a server (`-r HOST` or `S7TRACE_SERVER`).
     ServerRequired,

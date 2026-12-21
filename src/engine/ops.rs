@@ -873,6 +873,12 @@ pub fn execute(ctx: &ExecCtx, op: Op) -> anyhow::Result<OpOutput> {
             name,
             description,
         } => {
+            if let Err(e) = db::validation::validate_set_name(&name) {
+                return Ok(OpOutput::fail(
+                    error_code(&e).unwrap_or(ErrorCode::InvalidArgument),
+                    e.to_string(),
+                ));
+            }
             let plc_id: i64 = conn
                 .query_row(
                     "SELECT id FROM plc WHERE name = ?1",
@@ -1475,6 +1481,34 @@ mod tests {
             rusqlite::params![enabled],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn op_set_create_rejects_empty_and_comma_names() {
+        let conn = mem();
+        conn.execute(
+            "INSERT INTO plc (name, host) VALUES ('test-plc','127.0.0.1')",
+            [],
+        )
+        .unwrap();
+        for (name, needle) in [("", "empty"), ("   ", "empty"), ("a,b", "','")] {
+            let out = run(
+                &conn,
+                Op::SetCreate {
+                    plc: "test-plc".into(),
+                    name: name.into(),
+                    description: None,
+                },
+            )
+            .unwrap();
+            assert!(!out.ok, "name {name:?} should be rejected");
+            assert_eq!(out.code, Some(ErrorCode::InvalidArgument));
+            assert!(out.message.contains(needle), "{}", out.message);
+        }
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM metric_set", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
     }
 
     #[test]

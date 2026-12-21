@@ -133,13 +133,15 @@ pub enum Command {
         /// Direct HTTP SQL, curl, and browser calls are forbidden.
         query: String,
 
-        /// Output format. `json` carries `truncated` and `limit`; `text` and
-        /// `jsonl` report truncation on stderr.
+        /// Output format. `json` carries `truncated`, `limit` and
+        /// `requested_limit`; `text` and `jsonl` report truncation on stderr.
         #[arg(long = "format", value_enum, default_value_t = Format::Text)]
         format: Format,
 
-        /// Maximum rows to return; the default is the server's cap. A cut
-        /// result is reported, never silent.
+        /// Maximum rows to return. The server caps this at 10000 (the default);
+        /// a higher value is lowered to the server cap and reported as
+        /// `requested_limit` > `limit`. A cut result is reported, never silent.
+        /// For unlimited sample export use `sample-export`.
         #[arg(long = "limit", default_value_t = 10_000)]
         limit: u64,
 

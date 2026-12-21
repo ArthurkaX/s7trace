@@ -49,7 +49,7 @@ text as usual.
 | Code | Retryable | Exit | Meaning |
 |---|---|---|---|
 | `invalid_argument` | no | 1 | A flag or value in the request is wrong. |
-| `invalid_address` | no | 1 | The S7 address does not parse. |
+| `invalid_address` | no | 1 | The S7 address does not parse or is out of range (including a `read-raw` range the PLC rejects). |
 | `server_required` | no | 1 | The command needs `-r HOST` or `S7TRACE_SERVER`. |
 | `not_found` | no | 1 | A named PLC, tag, set, poll group, dataset or command does not exist. |
 | `conflict` | no | 1 | The target exists but its state forbids the change (already exists, dataset active, command no longer pending). |

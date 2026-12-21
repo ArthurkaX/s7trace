@@ -54,22 +54,37 @@ impl RawFormat {
     }
 }
 
-/// Print SQL result as columnar JSON:
-/// {"cols":[...],"rows":[[...],...],"truncated":bool,"limit":N}
-/// One line, no pretty-print. Types preserved (null/integer/float/string).
-/// `truncated` is true when the row cap `limit` cut the result short.
+/// Build a SQL result as columnar JSON:
+/// {"cols":[...],"rows":[[...],...],"truncated":bool,"limit":N,"requested_limit":M}
+/// Types preserved (null/integer/float/string).
+/// `truncated` is true when the row cap `limit` cut the result short;
+/// `requested_limit` is the limit the caller asked for before the server cap.
+pub fn columnar_json_value(
+    cols: &[String],
+    rows: &[serde_json::Value],
+    truncated: bool,
+    limit: u64,
+    requested_limit: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "cols": cols,
+        "rows": rows,
+        "truncated": truncated,
+        "limit": limit,
+        "requested_limit": requested_limit,
+    })
+}
+
+/// Print SQL result as columnar JSON (see [`columnar_json_value`]).
+/// One line, no pretty-print.
 pub fn print_columnar_json(
     cols: &[String],
     rows: &[serde_json::Value],
     truncated: bool,
     limit: u64,
+    requested_limit: u64,
 ) {
-    let obj = serde_json::json!({
-        "cols": cols,
-        "rows": rows,
-        "truncated": truncated,
-        "limit": limit,
-    });
+    let obj = columnar_json_value(cols, rows, truncated, limit, requested_limit);
     println!("{}", serde_json::to_string(&obj).unwrap_or_default());
 }
 
@@ -220,8 +235,11 @@ mod tests {
     fn test_columnar_json() {
         let cols = vec!["name".to_string(), "bad".to_string()];
         let rows: Vec<serde_json::Value> = vec![serde_json::json!(["Motor.Speed", 1])];
-        let output = serde_json::json!({"cols": cols, "rows": rows});
+        let output = columnar_json_value(&cols, &rows, true, 10_000, 100_000);
         assert_eq!(output["cols"][0], "name");
         assert_eq!(output["rows"][0][0], "Motor.Speed");
+        assert_eq!(output["truncated"], true);
+        assert_eq!(output["limit"], 10_000);
+        assert_eq!(output["requested_limit"], 100_000);
     }
 }

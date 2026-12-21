@@ -59,7 +59,9 @@ pub(super) fn execute_plc_read(
             })? as usize;
             let format_str = req["format"].as_str().unwrap_or("hex");
 
-            let data = client.read_db(db, start, len)?;
+            let data = client
+                .read_db(db, start, len)
+                .map_err(|e| map_read_raw_error(db, start, len, e))?;
             let ts = now_us();
 
             // Format the output
@@ -170,5 +172,66 @@ pub(super) fn execute_plc_read(
 
             Ok((true, json_result.to_string()))
         }
+    }
+}
+
+/// `read-raw` knows the DB/offset it asked for, so an out-of-range rejection
+/// without an address still names the requested range, and is a request error
+/// (`invalid_address`, not retryable) rather than a link/PLC failure.
+fn map_read_raw_error(db: u16, start: usize, len: usize, e: PlcError) -> anyhow::Error {
+    match e {
+        PlcError::AddressOutOfRange { address, detail } => {
+            let address = if address.is_empty() {
+                format!("DB{db}.DBB{start} (len {len})")
+            } else {
+                address
+            };
+            coded(
+                ErrorCode::InvalidAddress,
+                PlcError::AddressOutOfRange { address, detail }.to_string(),
+            )
+        }
+        other => anyhow::Error::new(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_raw_out_of_range_names_the_requested_range_as_invalid_address() {
+        let e = map_read_raw_error(
+            5,
+            10,
+            4,
+            PlcError::AddressOutOfRange {
+                address: String::new(),
+                detail: "DB not found".into(),
+            },
+        );
+        assert_eq!(error_code(&e), Some(ErrorCode::InvalidAddress));
+        assert_eq!(
+            e.to_string(),
+            "address DB5.DBB10 (len 4) out of range: DB not found"
+        );
+    }
+
+    #[test]
+    fn read_raw_keeps_a_known_address_and_other_errors_stay_plc_errors() {
+        let known = map_read_raw_error(
+            5,
+            10,
+            4,
+            PlcError::AddressOutOfRange {
+                address: "DB5@10".into(),
+                detail: "out of range".into(),
+            },
+        );
+        assert_eq!(error_code(&known), Some(ErrorCode::InvalidAddress));
+        assert!(known.to_string().contains("address DB5@10 out of range"));
+        let timeout = map_read_raw_error(5, 10, 4, PlcError::Timeout("slow".into()));
+        assert_eq!(error_code(&timeout), None);
+        assert_eq!(timeout.to_string(), "timeout: slow");
     }
 }

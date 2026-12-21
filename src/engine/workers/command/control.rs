@@ -566,15 +566,46 @@ pub(super) fn execute_control(
             }
 
             let set_name = set_arg.unwrap_or("default");
-            Ok((
-                true,
-                format!(
-                    "imported={imported} failed={} set={set_name}",
-                    failures.len()
-                ),
-            ))
+            Ok((true, tag_import_message(imported, &failures, set_name)))
         }
 
         other => Ok((false, format!("unknown control action '{other}'"))),
+    }
+}
+
+/// Summary line for `tag_import`, with the rejected signals appended so the
+/// remote `tag-import` output and `command-result` say which failed and why.
+fn tag_import_message(imported: u32, failures: &[(String, String)], set_name: &str) -> String {
+    let mut msg = format!(
+        "imported={imported} failed={} set={set_name}",
+        failures.len()
+    );
+    for (name, reason) in failures {
+        msg.push_str(&format!("\n  failed: {name} ({reason})"));
+    }
+    msg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tag_import_message_lists_each_failed_signal_with_its_reason() {
+        assert_eq!(
+            tag_import_message(3, &[], "default"),
+            "imported=3 failed=0 set=default"
+        );
+        let failures = vec![
+            ("badtype".to_string(), "invalid type 'x'".to_string()),
+            ("badaddr".to_string(), "invalid address: nope".to_string()),
+        ];
+        let msg = tag_import_message(1, &failures, "fast");
+        assert!(msg.starts_with("imported=1 failed=2 set=fast"), "{msg}");
+        assert!(msg.contains("failed: badtype (invalid type 'x')"), "{msg}");
+        assert!(
+            msg.contains("failed: badaddr (invalid address: nope)"),
+            "{msg}"
+        );
     }
 }

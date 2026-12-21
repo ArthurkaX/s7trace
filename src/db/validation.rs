@@ -165,6 +165,25 @@ pub struct InsertedTag {
     pub metric_set_id: i64,
 }
 
+/// Validate a metric set name for creation. Comma is rejected because set
+/// lists and imports treat it as a separator; empty names cannot be addressed
+/// on the command line.
+pub fn validate_set_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() {
+        return Err(coded(
+            ErrorCode::InvalidArgument,
+            "metric set name cannot be empty",
+        ));
+    }
+    if name.contains(',') {
+        return Err(coded(
+            ErrorCode::InvalidArgument,
+            format!("invalid metric set name '{name}': it cannot contain ','"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn insert_tag(
     conn: &Connection,
     plc_name: &str,
@@ -189,6 +208,20 @@ pub fn insert_tag(
                 plc_not_found(conn, plc_name),
             )
         })?;
+
+    // Validate only when the set would be created: existing sets with legacy
+    // names must keep accepting tags.
+    let set_name = metric_set.unwrap_or("default");
+    let existing_set_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM metric_set WHERE plc_id = ?1 AND name = ?2",
+            rusqlite::params![plc_id, set_name],
+            |row| row.get(0),
+        )
+        .ok();
+    if existing_set_id.is_none() {
+        validate_set_name(set_name)?;
+    }
 
     let poll_group_id: i64 = match conn.query_row(
         "SELECT id FROM poll_group WHERE name = ?1",
@@ -267,14 +300,9 @@ pub fn insert_tag(
     })?;
     let tag_id = conn.last_insert_rowid();
 
-    let set_name = metric_set.unwrap_or("default");
-    let metric_set_id: i64 = match conn.query_row(
-        "SELECT id FROM metric_set WHERE plc_id = ?1 AND name = ?2",
-        rusqlite::params![plc_id, set_name],
-        |row| row.get(0),
-    ) {
-        Ok(id) => id,
-        Err(_) => {
+    let metric_set_id: i64 = match existing_set_id {
+        Some(id) => id,
+        None => {
             conn.execute(
                 "INSERT INTO metric_set (plc_id, name, enabled, created_ts, updated_ts)
                  VALUES (?1, ?2, 1, ?3, ?3)",
@@ -527,5 +555,85 @@ mod tests {
             );
             assert_eq!(off, parsed.byte_offset, "{addr}");
         }
+    }
+
+    #[test]
+    fn validate_set_name_rejects_empty_and_comma() {
+        assert!(super::validate_set_name("fast_set").is_ok());
+        let empty = super::validate_set_name("  ").unwrap_err();
+        assert_eq!(
+            crate::types::error_code(&empty),
+            Some(ErrorCode::InvalidArgument)
+        );
+        assert!(empty.to_string().contains("empty"), "{empty}");
+        let comma = super::validate_set_name("a,b").unwrap_err();
+        assert_eq!(
+            crate::types::error_code(&comma),
+            Some(ErrorCode::InvalidArgument)
+        );
+        assert!(comma.to_string().contains("','"), "{comma}");
+    }
+
+    #[test]
+    fn insert_tag_validates_a_new_set_but_not_an_existing_one() {
+        let conn = crate::db::schema::open_memory().unwrap();
+        conn.execute_batch("INSERT INTO plc (name, host) VALUES ('p', 'h')")
+            .unwrap();
+        let addr = S7Address::parse("DB1.DBW0").unwrap();
+        let bad = match super::insert_tag(
+            &conn,
+            "p",
+            "t1",
+            &addr,
+            DataType::I16,
+            "g",
+            "on_change",
+            "on_change",
+            "state",
+            Some("new,bad"),
+        ) {
+            Ok(_) => panic!("an invalid set name must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            crate::types::error_code(&bad),
+            Some(ErrorCode::InvalidArgument)
+        );
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tag WHERE name = 't1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 0, "a rejected set name must not leave a tag behind");
+
+        // A set that already exists keeps working even with a legacy name.
+        conn.execute(
+            "INSERT INTO metric_set (plc_id, name, enabled, created_ts, updated_ts)
+             VALUES (1, 'legacy,set', 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        let inserted = super::insert_tag(
+            &conn,
+            "p",
+            "t2",
+            &addr,
+            DataType::I16,
+            "g",
+            "on_change",
+            "on_change",
+            "state",
+            Some("legacy,set"),
+        )
+        .unwrap();
+        assert!(inserted.metric_set_id > 0);
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM metric_set_tag WHERE tag_id = ?1",
+                rusqlite::params![inserted.tag_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
     }
 }

@@ -216,7 +216,9 @@ fn print_sql_result(
     }
     match fmt {
         Format::Text => cli::format::print_table(cols, rows),
-        Format::Json => cli::format::print_columnar_json(cols, rows, truncated, limit),
+        Format::Json => {
+            cli::format::print_columnar_json(cols, rows, truncated, limit, requested_limit)
+        }
         Format::Jsonl => cli::format::print_jsonl_rows(cols, rows),
     }
     if truncated {
